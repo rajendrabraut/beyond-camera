@@ -15,6 +15,7 @@ import android.net.Uri
 import androidx.exifinterface.media.ExifInterface
 import com.beyond.camera.MediaStoreSaver
 import com.beyond.camera.engine.BurstEngine
+import com.beyond.camera.engine.luma
 import com.google.android.gms.tasks.Tasks
 import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.segmentation.Segmentation
@@ -46,6 +47,8 @@ object PhotoProcessor {
         ExifInterface.TAG_FLASH,
         ExifInterface.TAG_WHITE_BALANCE
     )
+
+    private const val PROBE_WIDTH = 640
 
     data class Edit(
         val quality: Int,
@@ -90,7 +93,8 @@ object PhotoProcessor {
      *
      * [fullRes] is the full-resolution still taken right after an instant (preview-sized) save. When given,
      * it becomes the source instead of the published file, and [rotation] must be the still's rotation.
-     * With no [edit], the still simply replaces the instant photo.
+     * With no [edit], the still simply replaces the instant photo. A still that came out badly smeared (the phone
+     * moved) is dropped and the sharp instant photo, turned by [instantRotation], is used instead.
      */
     fun finish(
         context: Context,
@@ -99,12 +103,55 @@ object PhotoProcessor {
         edit: Edit?,
         location: Location?,
         extraFrames: List<File>,
-        fullRes: File? = null
+        fullRes: File? = null,
+        instantRotation: Int = rotation
     ): Boolean {
         val original = context.contentResolver.openInputStream(uri)?.use { it.readBytes() } ?: return false
-        val source = fullRes?.readBytes() ?: original
+        val still = fullRes?.readBytes()
+        // With extra frames the merge already picks the sharpest one as its reference.
+        val useStill = still != null &&
+            (extraFrames.isNotEmpty() || rotation != instantRotation || !smeared(still, original))
+        val source = if (still != null && useStill) still else original
+        return render(context, uri, source, if (useStill) rotation else instantRotation, edit, location, extraFrames,
+            original, useStill)
+    }
+
+    /** True when [still] shows far less detail than the [instant] photo of the same moment, compared at one size. */
+    private fun smeared(still: ByteArray, instant: ByteArray): Boolean {
+        val a = probe(still) ?: return false
+        val b = probe(instant) ?: return false
+        return b.isFarSharperThan(a)
+    }
+
+    private fun probe(jpeg: ByteArray): FrameQuality? {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size, bounds)
+        var sample = 1
+        while (bounds.outWidth / (sample * 2) >= PROBE_WIDTH) sample *= 2
+        val opts = BitmapFactory.Options().apply { inSampleSize = sample }
+        val decoded = BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size, opts) ?: return null
+        val height = PROBE_WIDTH * decoded.height / decoded.width
+        val small = Bitmap.createScaledBitmap(decoded, PROBE_WIDTH, height, true)
+        if (small != decoded) decoded.recycle()
+        val pixels = IntArray(PROBE_WIDTH * height)
+        small.getPixels(pixels, 0, PROBE_WIDTH, 0, 0, PROBE_WIDTH, height)
+        small.recycle()
+        return FrameQuality.measure(ByteArray(pixels.size) { luma(pixels[it]).toByte() }, PROBE_WIDTH, height)
+    }
+
+    private fun render(
+        context: Context,
+        uri: Uri,
+        source: ByteArray,
+        rotation: Int,
+        edit: Edit?,
+        location: Location?,
+        extraFrames: List<File>,
+        original: ByteArray,
+        useStill: Boolean
+    ): Boolean {
         if (edit == null || !edit.needed) {
-            return if (fullRes == null) false else replaceWithStill(context, uri, source, rotation, location, original)
+            return if (!useStill) false else replaceWithStill(context, uri, source, rotation, location, original)
         }
         val upright = edit.portrait || edit.square || edit.stampAt != null
         var bitmap = when {

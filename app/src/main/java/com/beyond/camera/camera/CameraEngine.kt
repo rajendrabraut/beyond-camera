@@ -61,7 +61,10 @@ import com.beyond.camera.MediaStoreSaver
 import com.beyond.camera.await
 import com.beyond.camera.settings.AntiBanding
 import com.beyond.camera.settings.VideoResolution
+import com.google.common.util.concurrent.ListenableFuture
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withTimeoutOrNull
 import java.util.concurrent.Executor
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
@@ -139,8 +142,16 @@ class CameraEngine(private val context: Context) {
     @Volatile private var sceneCheckedAt = 0L
     private val mainHandler = Handler(Looper.getMainLooper())
 
-    /** Lowest AE frame-rate range topping out at 30 fps: lets exposure lengthen in the dark. */
+    /** AE frame-rate range that lets exposure lengthen in the dark, but not so far that hands blur it. */
     private var lowLightFps: Range<Int>? = null
+
+    // Last settled auto-exposure reading (never a manual one), used to plan the Night exposure.
+    @Volatile private var meteredIso = 0
+    @Volatile private var meteredNs = 0L
+    private var opticalStabilization = false
+    private var nightPlan: NightExposure.Plan? = null
+    private var controlsPro: ProState? = null
+    private var controlsAntiBanding = AntiBanding.AUTO
 
     private val sceneCallback = object : CameraCaptureSession.CaptureCallback() {
         override fun onCaptureCompleted(
@@ -150,8 +161,24 @@ class CameraEngine(private val context: Context) {
         ) {
             result.get(CaptureResult.SENSOR_SENSITIVITY)?.let { liveIso = it }
             result.get(CaptureResult.SENSOR_EXPOSURE_TIME)?.let { liveExposureNs = it }
+            noteMetering(result)
             updateScene()
         }
+    }
+
+    private fun noteMetering(result: TotalCaptureResult) {
+        if (result.get(CaptureResult.CONTROL_AE_MODE) == CameraMetadata.CONTROL_AE_MODE_OFF) return
+        val settled = when (result.get(CaptureResult.CONTROL_AE_STATE)) {
+            null, CameraMetadata.CONTROL_AE_STATE_CONVERGED, CameraMetadata.CONTROL_AE_STATE_LOCKED,
+            CameraMetadata.CONTROL_AE_STATE_FLASH_REQUIRED -> true
+            else -> false
+        }
+        if (!settled) return
+        val iso = result.get(CaptureResult.SENSOR_SENSITIVITY) ?: return
+        val exposure = result.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: return
+        val boost = result.get(CaptureResult.CONTROL_POST_RAW_SENSITIVITY_BOOST) ?: 100
+        meteredIso = (iso.toLong() * boost / 100).toInt()
+        meteredNs = exposure
     }
 
     private fun noteTones(quality: FrameQuality) {
@@ -245,6 +272,9 @@ class CameraEngine(private val context: Context) {
             val preview = previewBuilder.build()
             liveIso = 0
             liveExposureNs = 0L
+            meteredIso = 0
+            meteredNs = 0L
+            nightPlan = null
             liveClipped = 0f
             liveShadows = 0f
             scene = Scene.NORMAL
@@ -355,10 +385,14 @@ class CameraEngine(private val context: Context) {
             lowLightFps = if (extensionOn) null else runCatching {
                 Camera2CameraInfo.from(cam.cameraInfo)
                     .getCameraCharacteristic(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
-                    ?.filter { it.upper in 24..30 && it.lower < it.upper }
-                    ?.minByOrNull { it.lower }
-                    ?.takeIf { it.lower <= 20 }
+                    ?.let { ranges -> NightExposure.dimFrameRate(ranges.map { it.lower..it.upper }) }
+                    ?.let { Range(it.first, it.last) }
             }.getOrNull()
+            opticalStabilization = runCatching {
+                Camera2CameraInfo.from(cam.cameraInfo)
+                    .getCameraCharacteristic(CameraCharacteristics.LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION)
+                    ?.contains(CameraMetadata.LENS_OPTICAL_STABILIZATION_MODE_ON) == true
+            }.getOrDefault(false)
             videoReady = videoCapture != null
             photoReady = imageCapture != null
             bound = true
@@ -501,10 +535,53 @@ class CameraEngine(private val context: Context) {
 
     /** Applies anti-banding and, in Pro mode, the manual values. */
     fun applyControls(pro: ProState?, antiBanding: AntiBanding) {
+        controlsPro = pro
+        controlsAntiBanding = antiBanding
         val cam = camera ?: return
         runCatching { cam.cameraControl.setExposureCompensationIndex(pro?.ev ?: 0) }
-        if (usingExtension) return
-        runCatching {
+        pushOptions()
+    }
+
+    /**
+     * Switches to the planned Night exposure and returns how many frames to merge. Stays on automatic exposure
+     * when the phone has no manual control, the flash is in use, or automatic is already the better choice.
+     * Always pair with [endNight].
+     */
+    suspend fun beginNight(flashOff: Boolean): Int {
+        val caps = proCaps
+        val iso = caps?.isoRange
+        val shutter = caps?.exposureRangeNs
+        if (!flashOff || usingExtension || caps?.manualSensor != true || iso == null || shutter == null) {
+            return NightExposure.AUTO_FRAMES
+        }
+        val plan = NightExposure.plan(meteredIso, meteredNs, iso, shutter, opticalStabilization)
+            ?: return NightExposure.AUTO_FRAMES
+        nightPlan = plan
+        return try {
+            withTimeoutOrNull(1_500) { pushOptions()?.await(mainExecutor) }
+            plan.frames
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            endNight()
+            NightExposure.AUTO_FRAMES
+        }
+    }
+
+    /** Back to automatic exposure after a Night capture. */
+    fun endNight() {
+        if (nightPlan == null) return
+        nightPlan = null
+        pushOptions()
+    }
+
+    private fun pushOptions(): ListenableFuture<Void?>? {
+        val cam = camera ?: return null
+        if (usingExtension) return null
+        val pro = controlsPro
+        val antiBanding = controlsAntiBanding
+        val night = nightPlan
+        return runCatching {
             val options = CaptureRequestOptions.Builder()
             if (photoFrames != null) {
                 val info = Camera2CameraInfo.from(cam.cameraInfo)
@@ -515,14 +592,13 @@ class CameraEngine(private val context: Context) {
                 ) {
                     options.setCaptureRequestOption(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, fps)
                 }
-                if (info.getCameraCharacteristic(CameraCharacteristics.LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION)
-                        ?.contains(CameraMetadata.LENS_OPTICAL_STABILIZATION_MODE_ON) == true
-                ) {
-                    options.setCaptureRequestOption(
-                        CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE,
-                        CameraMetadata.LENS_OPTICAL_STABILIZATION_MODE_ON
-                    )
-                }
+            }
+            // Every photo mode, Night included: its longer exposures need the steadier lens most.
+            if (imageCapture != null && opticalStabilization) {
+                options.setCaptureRequestOption(
+                    CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE,
+                    CameraMetadata.LENS_OPTICAL_STABILIZATION_MODE_ON
+                )
             }
             options.setCaptureRequestOption(
                 CaptureRequest.CONTROL_AE_ANTIBANDING_MODE,
@@ -552,8 +628,13 @@ class CameraEngine(private val context: Context) {
                     options.setCaptureRequestOption(CaptureRequest.SENSOR_EXPOSURE_TIME, pro.shutterNs ?: 20_000_000L)
                 }
             }
+            if (night != null) {
+                options.setCaptureRequestOption(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_OFF)
+                options.setCaptureRequestOption(CaptureRequest.SENSOR_SENSITIVITY, night.iso)
+                options.setCaptureRequestOption(CaptureRequest.SENSOR_EXPOSURE_TIME, night.exposureNs)
+            }
             Camera2CameraControl.from(cam.cameraControl).setCaptureRequestOptions(options.build())
-        }
+        }.getOrNull()
     }
 
     fun setFlashMode(mode: Int) {

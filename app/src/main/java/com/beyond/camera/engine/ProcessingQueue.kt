@@ -50,11 +50,12 @@ object ProcessingQueue {
         edit: PhotoProcessor.Edit?,
         location: Location?,
         extraFrames: List<File>,
-        fullRes: File? = null
+        fullRes: File? = null,
+        instantRotation: Int = rotation
     ) {
         jobs.trySend {
             val replaced = try {
-                PhotoProcessor.finish(context, uri, rotation, edit, location, extraFrames, fullRes)
+                PhotoProcessor.finish(context, uri, rotation, edit, location, extraFrames, fullRes, instantRotation)
             } catch (_: Exception) {
                 false
             } catch (_: OutOfMemoryError) {
