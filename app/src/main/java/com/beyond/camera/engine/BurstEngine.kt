@@ -41,7 +41,9 @@ object BurstEngine {
         val sharpen: Float = 0.35f,
         val saturation: Float = 1.05f,
         /** Overall brightening in linear light (Night). Highlights are compressed, not clipped. */
-        val gain: Float = 1f
+        val gain: Float = 1f,
+        /** 0..1: brightness-noise (grain) reduction. Follows the measured noise, so clean photos are untouched. */
+        val grain: Float = 0.6f
     )
 
     private class Luma(val w: Int, val h: Int, val d: IntArray)
@@ -52,6 +54,7 @@ object BurstEngine {
     private const val TILE = 32           // the same tile at full resolution
     private const val STRIP_TILES = 4     // tile rows merged per strip
     private const val REFINE = 2          // full-resolution refinement search radius
+    private const val CLEARLY_BETTER = 0.97f // smaller gains are noise, not a better match
 
     private val TO_LIN = FloatArray(256) { srgbToLinear(it / 255f) }
     private val FROM_LIN = IntArray(4097) { (linearToSrgb(it / 4096f) * 255f + 0.5f).toInt().coerceIn(0, 255) }
@@ -160,20 +163,21 @@ object BurstEngine {
                 @Suppress("DEPRECATION")
                 decoders.add(BitmapRegionDecoder.newInstance(f, 0, f.size, false) ?: return null)
             }
-            val sigma = noiseOfRegion(decoders[ref], w, h)
+            val noise = noiseOf(decoders[ref], w, h)
 
-            // Per-pixel ghost test on the green channel; thresholds follow the measured noise.
-            val g1 = 2.5f * sigma + 4f
-            val g2 = g1 * 3f
-            val ghost = IntArray(256) { d ->
-                when {
-                    d <= g1 -> 256
-                    d >= g2 -> 0
-                    else -> (256f * (g2 - d) / (g2 - g1)).toInt()
+            // Per-pixel ghost test on the green channel. Two shots of the same dark wall differ by more than two
+            // shots of the same bright wall, so the thresholds follow the noise measured at each brightness.
+            val ghost = Array(256) { v ->
+                val g1 = 3.5f * noise.at(v) + 4f
+                val g2 = g1 * 2.5f
+                IntArray(256) { d ->
+                    when {
+                        d <= g1 -> 256
+                        d >= g2 -> 0
+                        else -> (256f * (g2 - d) / (g2 - g1)).toInt()
+                    }
                 }
             }
-            val tile1 = 1.5f * sigma + 3f
-            val tile2 = 4f * sigma + 10f
 
             val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
             val tilesX = (w + TILE - 1) / TILE
@@ -244,6 +248,9 @@ object BurstEngine {
                         var bx = ox[i][t]
                         var by = oy[i][t]
                         var best = tileError(refBuf, y0, buf, top, altRows[i], w, x0, x1, y0, y1, bx, by, luts[i])
+                        val sigma = tileNoise(refBuf, w, x0, x1, rows, noise)
+                        val tile1 = 1.8f * sigma + 3f
+                        val tile2 = 4.5f * sigma + 10f
                         val cx = bx
                         val cy = by
                         for (round in 0 until 3) {
@@ -253,7 +260,7 @@ object BurstEngine {
                                 val ny = by + if (d == 2) 1 else if (d == 3) -1 else 0
                                 if (abs(nx - cx) > REFINE || abs(ny - cy) > REFINE) continue
                                 val e = tileError(refBuf, y0, buf, top, altRows[i], w, x0, x1, y0, y1, nx, ny, luts[i])
-                                if (e < best) {
+                                if (e < best * CLEARLY_BETTER) {
                                     best = e
                                     bx = nx
                                     by = ny
@@ -298,7 +305,7 @@ object BurstEngine {
                                     if (ay < 0 || ay >= altRows[i] || ax < 0 || ax >= w) continue
                                     val q = altBuf[i]!![ay * w + ax]
                                     val qg = (q shr 8) and 255
-                                    val wi = (wt * ghost[abs(qg - rg)]) shr 8
+                                    val wi = (wt * ghost[rg][abs(qg - rg)]) shr 8
                                     if (wi == 0) continue
                                     sr += ((q shr 16) and 255) * wi
                                     sg += qg * wi
@@ -344,7 +351,7 @@ object BurstEngine {
                                         // Only trust this frame where it shows the same scene as the reference.
                                         val lut = luts[i]
                                         val normalised = if (lut != null) lut[qg] else qg
-                                        wi *= ghost[abs(normalised - rg)] / 256f
+                                        wi *= ghost[rg][abs(normalised - rg)] / 256f
                                         wi *= wt / 256f
                                     }
                                     if (wi <= 0.001f) continue
@@ -372,7 +379,7 @@ object BurstEngine {
                 ty0 += STRIP_TILES
             }
 
-            finish(out, p, sigma * 0.6f)
+            finish(out, p, noise.typical() * 0.6f)
             return out
         } catch (e: OutOfMemoryError) {
             return null
@@ -455,7 +462,38 @@ object BurstEngine {
             }
             prev = Motion(tx, ty, dx, dy)
         }
-        return prev!!
+        return steady(ref, alt, prev!!)
+    }
+
+    /**
+     * Hand shake moves the whole picture together. In dark, noisy or plain tiles the best match is mostly chance,
+     * and following it smears fine texture, so a tile keeps its own motion only when that is clearly better.
+     */
+    private fun steady(ref: Luma, alt: Luma, m: Motion): Motion {
+        val gx = m.dx.sortedArray()[m.dx.size / 2]
+        val gy = m.dy.sortedArray()[m.dy.size / 2]
+        for (j in 0 until m.ty) for (i in 0 until m.tx) {
+            val k = j * m.tx + i
+            if (m.dx[k] == gx && m.dy[k] == gy) continue
+            val own = tileSad(ref, alt, i * TILE_Q, j * TILE_Q, m.dx[k], m.dy[k], Int.MAX_VALUE)
+            val shared = tileSad(ref, alt, i * TILE_Q, j * TILE_Q, gx, gy, Int.MAX_VALUE)
+            if (shared <= own * 1.35f + TILE_Q * TILE_Q) {
+                m.dx[k] = gx
+                m.dy[k] = gy
+            }
+        }
+        return m
+    }
+
+    /** Average measured noise over the brightness levels in one tile. */
+    private fun tileNoise(refBuf: IntArray, w: Int, x0: Int, x1: Int, rows: Int, noise: NoiseModel): Float {
+        var sum = 0f
+        var count = 0
+        for (y in 0 until rows step 8) for (x in x0 until x1 step 8) {
+            sum += noise.at((refBuf[y * w + x] shr 8) and 255)
+            count++
+        }
+        return if (count == 0) 0f else sum / count
     }
 
     private fun tileSad(r: Luma, a: Luma, x0: Int, y0: Int, ox: Int, oy: Int, limit: Int): Int {
@@ -580,9 +618,16 @@ object BurstEngine {
 
     /** Local tone mapping + chroma noise reduction + saturation, then sharpening. In place. */
     private fun finish(bitmap: Bitmap, p: Params, sigma: Float) {
-        val low = lowMaps(bitmap) ?: return
         val w = bitmap.width
         val h = bitmap.height
+        val reader = RowReader { y, count, into -> bitmap.getPixels(into, 0, w, 0, y, w, count) }
+        // Grain goes first: the tone curve below lifts dark areas, and would lift their noise with them.
+        if (p.grain > 0f) {
+            GrainFilter.apply(w, h, NoiseModel.measure(w, h, reader), p.grain, reader) { y, count, from ->
+                bitmap.setPixels(from, 0, w, 0, y, w, count)
+            }
+        }
+        val low = lowMaps(bitmap) ?: return
         val sx = low.w.toFloat() / w
         val sy = low.h.toFloat() / h
         val chromaT = 8f + 2.5f * sigma
@@ -656,7 +701,11 @@ object BurstEngine {
             bitmap.setPixels(buf, 0, w, 0, y0, w, n)
             y0 += n
         }
-        if (p.sharpen > 0f) sharpen(bitmap, p.sharpen, (2f * sigma + 4f).toInt())
+        if (p.sharpen > 0f) {
+            // Measured again after the tone curve, which changes how strong the remaining noise is.
+            val left = NoiseModel.measure(w, h, reader)
+            sharpen(bitmap, p.sharpen, IntArray(256) { v -> (4.5f * left.at(v) + 4f).toInt().coerceIn(4, 80) })
+        }
     }
 
     /** Brightness-dependent gain: lifts shadows, gently holds highlights, leaves mid-tones. */
@@ -728,13 +777,12 @@ object BurstEngine {
         return dst
     }
 
-    /** Unsharp mask (4-neighbour) that ignores changes smaller than [threshold], so noise isn't sharpened. */
-    private fun sharpen(bitmap: Bitmap, amount: Float, threshold: Int) {
+    /** Unsharp mask (4-neighbour) that ignores changes below [threshold] (per brightness), so noise isn't sharpened. */
+    private fun sharpen(bitmap: Bitmap, amount: Float, threshold: IntArray) {
         val w = bitmap.width
         val h = bitmap.height
         if (w < 3 || h < 3) return
         val k = (amount * 256f).toInt()
-        val t = threshold.coerceIn(4, 40)
         val rows = 128
         val buf = IntArray(w * (rows + 2))
         val out = IntArray(w * rows)
@@ -758,8 +806,9 @@ object BurstEngine {
                     val lf = buf[c + xl]
                     val rt = buf[c + xr]
                     // Work on brightness so colours don't fringe.
-                    val yc = lumaOf(p)
-                    val lap = 4 * yc - lumaOf(up) - lumaOf(dn) - lumaOf(lf) - lumaOf(rt)
+                    val yc = luma(p)
+                    val lap = 4 * yc - luma(up) - luma(dn) - luma(lf) - luma(rt)
+                    val t = threshold[yc]
                     if (lap > -t && lap < t) {
                         out[j * w + x] = p
                         continue
@@ -775,8 +824,6 @@ object BurstEngine {
             y0 = y1
         }
     }
-
-    private fun lumaOf(p: Int): Int = (((p shr 16) and 255) * 77 + ((p shr 8) and 255) * 150 + (p and 255) * 29) shr 8
 
     // ---------------------------------------------------------------------------------------------
     // Decoding helpers
@@ -799,7 +846,7 @@ object BurstEngine {
         val px = IntArray(w * h)
         bitmap.getPixels(px, 0, w, 0, 0, w, h)
         bitmap.recycle()
-        for (i in px.indices) px[i] = lumaOf(px[i])
+        for (i in px.indices) px[i] = luma(px[i])
         return Luma(w, h, px)
     }
 
@@ -818,18 +865,14 @@ object BurstEngine {
         }
     }
 
-    /** Noise level (8-bit units) from a centre crop: median of neighbour differences. */
-    private fun noiseOfRegion(decoder: BitmapRegionDecoder, w: Int, h: Int): Float {
-        val s = min(512, min(w, h))
-        val x0 = (w - s) / 2
-        val y0 = (h - s) / 2
+    /** Noise by brightness, from a full-width band across the middle of the photo. */
+    private fun noiseOf(decoder: BitmapRegionDecoder, w: Int, h: Int): NoiseModel {
+        val rows = min(768, h)
+        val top = (h - rows) / 2
         val opts = BitmapFactory.Options().apply { inPreferredConfig = Bitmap.Config.ARGB_8888 }
-        val region = runCatching { decoder.decodeRegion(Rect(x0, y0, x0 + s, y0 + s), opts) }.getOrNull() ?: return 3f
-        return try {
-            estimateNoise(region)
-        } finally {
-            region.recycle()
-        }
+        val band = IntArray(w * rows)
+        decodeRows(decoder, w, top, top + rows, opts, band)
+        return NoiseModel.measure(w, rows) { y, count, into -> System.arraycopy(band, y * w, into, 0, count * w) }
     }
 
     private fun estimateNoise(bitmap: Bitmap): Float {

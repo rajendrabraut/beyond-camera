@@ -9,7 +9,7 @@ and CameraX.
 |---|---|
 | Photo | Rapid capture with flash off, optional HDR and live QR / barcode hints |
 | Portrait | Keeps the person sharp and blurs the background (on-device segmentation) |
-| Night | Saves the first shot immediately and merges three frames to brighten dark scenes and reduce noise |
+| Night | Saves the first shot immediately and merges 4 to 6 longer exposures to brighten dark scenes and reduce noise |
 | Pro | White balance, focus, shutter speed, ISO and exposure, where the phone's camera supports them |
 | Video | 720p / 1080p with stabilisation when the phone supports it |
 | Clip | Short video that stops by itself after 10 / 15 / 30 / 60 seconds |
@@ -23,8 +23,7 @@ With flash off, Photo mode looks at up to three recent camera frames already ava
 shutter tap. It selects an earlier frame within 120 ms only when it matches the latest scene
 and shows materially sharper edges. The camera stream determines the available resolution.
 When the stream has no recent frame, Photo requests a hardware still. On compatible cameras,
-Photo enables optical stabilization and requests a fixed 30 fps auto-exposure range to help
-limit long exposures. JPEG encoding and HDR finishing run afterward. Pro, Portrait and Night
+Photo enables optical stabilization and limits how slow the shutter may get. JPEG encoding and HDR finishing run afterward. Pro, Portrait and Night
 use maximum-quality still capture.
 
 The app's own engine (`engine/BurstEngine.kt`) was written from scratch, following openly published
@@ -37,13 +36,16 @@ methods (no code copied):
 - **Robust merge**: tiles that don't match the reference, and single pixels that changed (people,
   leaves), are left out, with thresholds set from the noise the engine measures in each photo. The
   sharpest frame is used as the reference.
+- **Grain removal**: the engine measures the noise at each brightness level, then smooths only where
+  local contrast is no larger than that noise (a self-guided filter after He, Sun and Tang). It runs
+  before shadows are lifted, so their noise isn't lifted too. Clean daylight photos are left alone.
 - **Finishing**: local tone mapping on a smooth base layer (shadows lifted, highlights held, fine
   detail kept), edge-aware colour-noise reduction, and sharpening that skips noise.
 
 | Mode | What the engine does |
 |---|---|
 | Photo (Smart processing on) | Single-frame tone, colour-noise reduction and sharpening |
-| Night | Three frames merged for brightness and noise reduction. The shutter ring spins during capture |
+| Night | 4 to 6 frames merged for brightness and noise reduction. The shutter ring spins during capture |
 | HDR | Single-frame local tone mapping with stronger shadow lift and highlight compression |
 | Enhanced zoom at 2x and above | Single-frame noise-aware sharpening |
 | Portrait | On-device background blur, with finishing applied first when Smart processing is on |
@@ -53,14 +55,23 @@ Each tap saves the original JPEG to the gallery. The app then applies any finish
 time stamp in the background and replaces that same gallery item. Hold the shutter for a continuous
 burst of originals by default. Pro and CameraX Extensions save the camera's JPEG directly.
 
+## Night exposure and sharpness
+
+On phones with manual sensor control and flash off, Night reads the metered exposure and trades ISO for
+shutter time: up to 1/10 s with optical stabilization, 1/20 s without (both avoid lamp flicker bands). When
+auto-exposure is already at its limit it gathers up to twice the light. Other phones merge 5 automatic frames.
+
+The full-resolution still is requested at the tap, not after the instant photo is saved. If it still comes
+out heavily smeared because the phone moved, the sharp instant photo is kept instead.
+
 ## Scene-aware capture
 
 The live view tracks ISO, exposure and the share of blown-out and crushed areas, and sorts the
 scene into normal, low light or high contrast (with hysteresis, so it doesn't flicker). With Smart
 processing on, Photo merges extra frames in the background in dim light and uses the HDR look in
 high-contrast scenes; manual HDR always wins. A small teal icon shows which is active. In the dark,
-auto-exposure may lower the frame rate (it picks the lowest range that tops out at 30 fps) for
-brighter photos and video. This is skipped with manual Pro exposure and the phone maker's extensions.
+auto-exposure may lower the frame rate (ranges that stop at 15 fps or above are preferred, because slower
+ones blur handheld shots) for brighter photos and video. This is skipped with manual Pro exposure and the phone maker's extensions.
 
 ## Other features
 
@@ -126,7 +137,7 @@ If neither file exists, the release build is signed with the debug key, so it st
 Rapid taps in Photo mode can save separate frames while JPEG encoding and enhancement run.
 If two taps arrive between camera frames, both photos can show the same frame. The shutter dims
 while a flash or other still capture is in progress.
-Night saves its first frame while the shutter ring indicates the three-frame capture.
+Night saves its first frame while the shutter ring indicates the rest of the capture.
 
 ## Installing from GitHub Releases
 
@@ -146,9 +157,9 @@ The iOS GitHub workflow compiles the device build and launches the simulator bui
 
 ## Versioning
 
-Four-part Android versions use `a.b.c.d` (current: `1.1.0.0`).
-The Android version code is `a*10000000 + b*100000 + c*1000 + d` (`1.1.0.0` = `11000000`).
-The iOS marketing version is `1.1.0`.
+Four-part Android versions use `a.b.c.d` (current: `1.1.1.0`).
+The Android version code is `a*10000000 + b*1000000 + c*1000 + d` (`1.1.1.0` = `11001000`).
+The iOS marketing version is `1.1.1`.
 
 ## Tech stack
 

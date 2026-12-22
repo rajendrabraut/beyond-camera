@@ -2,6 +2,7 @@ package com.beyond.camera
 
 import android.Manifest
 import android.media.MediaActionSound
+import android.content.Context
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
@@ -138,6 +139,33 @@ private val photoStorage = Dispatchers.IO.limitedParallelism(2)
 
 // Full-resolution stills fetched after instant saves; beyond this, rapid taps keep the instant photo.
 private const val MAX_PENDING_STILLS = 6
+
+// Full-resolution frames merged for a Photo in dim light.
+private const val LOW_LIGHT_FRAMES = 4
+
+private class Still(val file: File, val rotation: Int)
+
+/** Takes [count] full-resolution stills back to back into cache files. Keeps what it got if one fails. */
+private suspend fun takeStills(context: Context, engine: CameraEngine, count: Int, into: MutableList<Still>) {
+    try {
+        repeat(count) {
+            val frame = engine.capture()
+            val file = MediaStoreSaver.tempFile(context, "jpg")
+            var written = false
+            try {
+                withContext(Dispatchers.IO) { file.writeBytes(frame.jpeg) }
+                into.add(Still(file, frame.rotation))
+                written = true
+            } finally {
+                if (!written) file.delete()
+            }
+        }
+    } catch (e: CancellationException) {
+        throw e
+    } catch (_: Exception) {
+        // The first photo is saved separately; fewer extra frames still merge fine.
+    }
+}
 
 private class Live {
     var recording: Recording? = null
@@ -376,7 +404,27 @@ fun CameraScreen(
         }
         inFlight++
         ProcessingQueue.captureStarted()
+        val stills = mutableListOf<Still>()
+        var stillsJob: Job? = null
+        var queued = false
         try {
+            // The instant save uses a preview-sized frame (about 3 MP); the sensor's full-resolution still replaces
+            // it in the background. Ask for it right at the tap: people lower the phone within half a second, so a
+            // still taken after encoding and saving is often blurred. Burst shots stay instant.
+            if (snapshot != null && !originalOnly) {
+                if (pendingStills.incrementAndGet() <= MAX_PENDING_STILLS) {
+                    stillsJob = scope.launch(start = CoroutineStart.UNDISPATCHED) {
+                        try {
+                            takeStills(app, engine, if (autoNight) LOW_LIGHT_FRAMES else 1, stills)
+                        } finally {
+                            pendingStills.decrementAndGet()
+                        }
+                    }
+                } else {
+                    pendingStills.decrementAndGet()
+                }
+            }
+            val nightFrames = if (mergeNight) engine.beginNight(flash == FlashSetting.OFF) else 1
             var frameStarted = SystemClock.elapsedRealtime()
             val frameDispatched = frameStarted
             val frame = when {
@@ -393,6 +441,14 @@ fun CameraScreen(
                 }
             }
             val frameFinished = SystemClock.elapsedRealtime()
+            // Without an instant frame, the first still is the photo; the rest of the merge follows at once,
+            // while that first one is being saved.
+            val moreFrames = if (mergeNight) nightFrames - 1 else if (still && autoNight) LOW_LIGHT_FRAMES - 1 else 0
+            if (moreFrames > 0) {
+                stillsJob = scope.launch(start = CoroutineStart.UNDISPATCHED) {
+                    takeStills(app, engine, moreFrames, stills)
+                }
+            }
             val (uri, location) = withContext(photoStorage) {
                 val writeStarted = SystemClock.elapsedRealtime()
                 val location = if (saveLocation) LocationHelper.lastKnown(app) else null
@@ -419,67 +475,13 @@ fun CameraScreen(
                 last = MediaItem(uri, false)
             }
 
-            // The instant save used a preview-sized frame (about 3 MP). Take the sensor's full-resolution
-            // still now and swap it into the same gallery file in the background. Burst shots stay instant.
-            var fullRes: File? = null
-            var stillRotation = frame.rotation
-            if (snapshot != null && !originalOnly && pendingStills.incrementAndGet() <= MAX_PENDING_STILLS) {
-                try {
-                    val still = engine.capture()
-                    val file = MediaStoreSaver.tempFile(app, "jpg")
-                    withContext(Dispatchers.IO) { file.writeBytes(still.jpeg) }
-                    fullRes = file
-                    stillRotation = still.rotation
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (_: Exception) {
-                    // Keep the instant photo.
-                } finally {
-                    pendingStills.decrementAndGet()
-                }
-            } else if (snapshot != null && !originalOnly) {
-                pendingStills.decrementAndGet()
-            }
+            stillsJob?.join()
+            val fullRes = if (snapshot != null) stills.firstOrNull() else null
             if (edit == null && fullRes == null) return true
-
-            // Night, and Photo in dim light, merge extra frames. Put them in cache so queued edits retain no JPEGs.
-            val extraFrames = mutableListOf<File>()
-            var queued = false
-            try {
-                if (mergeNight) {
-                    repeat(2) {
-                        val extra = engine.capture()
-                        val file = MediaStoreSaver.tempFile(app, "jpg")
-                        extraFrames.add(file)
-                        withContext(Dispatchers.IO) { file.writeBytes(extra.jpeg) }
-                    }
-                } else if (autoNight) {
-                    // Taken after the instant save, so nothing waits. Fewer frames still merge fine.
-                    try {
-                        repeat(2) {
-                            val extra = engine.capture()
-                            val file = MediaStoreSaver.tempFile(app, "jpg")
-                            withContext(Dispatchers.IO) { file.writeBytes(extra.jpeg) }
-                            extraFrames.add(file)
-                        }
-                    } catch (e: CancellationException) {
-                        throw e
-                    } catch (_: Exception) {
-                        // Merge whatever was captured.
-                    }
-                }
-                ProcessingQueue.submit(app, uri, stillRotation, edit, location, extraFrames, fullRes)
-                queued = true
-            } catch (e: CancellationException) {
-                throw e
-            } catch (_: Exception) {
-                // The original is already in the gallery.
-            } finally {
-                if (!queued) {
-                    extraFrames.forEach { it.delete() }
-                    fullRes?.delete()
-                }
-            }
+            val extraFrames = stills.filter { it !== fullRes }.map { it.file }
+            ProcessingQueue.submit(app, uri, fullRes?.rotation ?: frame.rotation, edit, location, extraFrames,
+                fullRes?.file, frame.rotation)
+            queued = true
             return true
         } catch (e: CancellationException) {
             throw e
@@ -487,8 +489,13 @@ fun CameraScreen(
             app.toast("Couldn't take the photo")
             return false
         } finally {
+            if (!queued) {
+                stillsJob?.cancel()
+                stills.forEach { it.file.delete() }
+            }
             ProcessingQueue.captureFinished()
             if (mergeNight) {
+                engine.endNight()
                 capturing = false
                 nightCapturing = false
             }
