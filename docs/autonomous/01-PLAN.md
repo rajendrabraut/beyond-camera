@@ -9,6 +9,6 @@
 | 3 | Daylight photos unchanged | Daylight scores within 2% of the previous engine, or better | Verified in simulation |
 | 4 | Night gathers more light without hand blur | `NightExposureTest` | Unit tested; phone check pending |
 | 5 | Full-resolution still matches the tap | Still requested before encoding and saving | Built; phone check pending |
-| 6 | iOS uses best photo quality and size | iOS CI build, then a device photo | iOS workflow; phone check pending |
+| 6 | iOS uses best photo quality and size | iOS CI build, then a device photo | Not compiled yet: the iOS job never started |
 
 Next candidates: true multi-exposure HDR (HDR is single-frame today), RAW capture for Night, parallel merging.
