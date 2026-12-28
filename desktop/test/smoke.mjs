@@ -55,7 +55,7 @@ try {
     return result.result.value
   }
   const files = kind => { try { return readdirSync(saved).filter(f => f.endsWith(kind)) } catch { return [] } }
-  const ready = () => js("!document.getElementById('shutter').disabled")
+  const ready = () => js("document.getElementById('shutter')?.disabled === false")
   const press = () => js("document.getElementById('shutter').click()")
   const mode = name => js(`document.querySelector('[data-mode=${name}]').click()`)
   const note = () => js("document.getElementById('note').textContent")
