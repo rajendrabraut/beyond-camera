@@ -1,3 +1,4 @@
+import AudioToolbox
 import AVFoundation
 import Photos
 import SwiftUI
@@ -13,6 +14,8 @@ final class CameraController: NSObject, ObservableObject {
     let session = AVCaptureSession()
     private let queue = DispatchQueue(label: "com.beyond.camera.capture", qos: .userInitiated)
     private let storage = DispatchQueue(label: "com.beyond.camera.storage", qos: .utility)
+    private static let startSound: SystemSoundID = 1117 // the system's begin and end recording sounds
+    private static let stopSound: SystemSoundID = 1118
     private let folderKey = "capture-folder-bookmark"
     private let photos = AVCapturePhotoOutput()
     private let movies = AVCaptureMovieFileOutput()
@@ -164,15 +167,18 @@ final class CameraController: NSObject, ObservableObject {
         }
         let orientation = captureOrientation()
         authorize(.audio) { withAudio in
-            self.queue.async {
-                guard self.active, self.session.isRunning, !self.movies.isRecording else {
-                    DispatchQueue.main.async { self.transitioning = false }
-                    return
+            // iOS plays the photo click itself, but not the video sounds. Recording waits so this one isn't in it.
+            AudioServicesPlaySystemSoundWithCompletion(Self.startSound) {
+                self.queue.async {
+                    guard self.active, self.session.isRunning, !self.movies.isRecording else {
+                        DispatchQueue.main.async { self.transitioning = false }
+                        return
+                    }
+                    if withAudio { self.addAudioInput() }
+                    let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".mov")
+                    self.configure(self.movies.connection(with: .video), orientation)
+                    self.movies.startRecording(to: url, recordingDelegate: self)
                 }
-                if withAudio { self.addAudioInput() }
-                let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".mov")
-                self.configure(self.movies.connection(with: .video), orientation)
-                self.movies.startRecording(to: url, recordingDelegate: self)
             }
         }
     }
@@ -237,6 +243,8 @@ final class CameraController: NSObject, ObservableObject {
         if session.canAddInput(input) {
             session.addInput(input)
             audioInput = input
+            // Otherwise iOS mutes the video sounds while the microphone is attached.
+            try? AVAudioSession.sharedInstance().setAllowHapticsAndSystemSoundsDuringRecording(true)
         }
     }
 
@@ -347,6 +355,7 @@ extension CameraController: AVCaptureFileOutputRecordingDelegate {
     }
 
     func fileOutput(_ output: AVCaptureFileOutput, didFinishRecordingTo fileURL: URL, from connections: [AVCaptureConnection], error: Error?) {
+        AudioServicesPlaySystemSound(Self.stopSound)
         DispatchQueue.main.async {
             self.recording = false
             self.transitioning = false

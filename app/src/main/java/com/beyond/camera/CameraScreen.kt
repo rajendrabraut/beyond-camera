@@ -80,6 +80,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.beyond.camera.camera.BindConfig
 import com.beyond.camera.camera.CameraEngine
@@ -203,7 +204,14 @@ fun CameraScreen(
             implementationMode = PreviewView.ImplementationMode.COMPATIBLE
         }
     }
-    val sound = remember { MediaActionSound() }
+    // Loaded ahead of time: otherwise the first click comes late.
+    val sound = remember {
+        MediaActionSound().apply {
+            for (name in listOf(
+                MediaActionSound.SHUTTER_CLICK, MediaActionSound.START_VIDEO_RECORDING, MediaActionSound.STOP_VIDEO_RECORDING
+            )) runCatching { load(name) }
+        }
+    }
     val mainHandler = remember { Handler(Looper.getMainLooper()) }
     val live = remember { Live() }
     val scanPaused = remember { AtomicBoolean(false) }
@@ -350,6 +358,10 @@ fun CameraScreen(
     }
 
     // ---- Actions -------------------------------------------------------------------------------
+    fun playSound(name: Int) {
+        if (settings.shutterSound) runCatching { sound.play(name) }
+    }
+
     suspend fun capturePhoto(originalOnly: Boolean = false): Boolean {
         if (!engine.photoReady || operationBusy) return false
         val captureStarted = SystemClock.elapsedRealtime()
@@ -360,7 +372,7 @@ fun CameraScreen(
         val snapshot = if (instant) engine.photoSnapshot() else null
         val still = snapshot == null
         if (still && capturing) return false
-        if (settings.shutterSound) runCatching { sound.play(MediaActionSound.SHUTTER_CLICK) }
+        playSound(MediaActionSound.SHUTTER_CLICK)
         flashTick = System.nanoTime()
 
         val capturedAt = System.currentTimeMillis()
@@ -521,16 +533,7 @@ fun CameraScreen(
         }
     }
 
-    fun toggleVideo() {
-        val current = live.recording
-        if (current != null) {
-            if (live.videoStopRequestedAt != null) return
-            live.videoStopRequestedAt = SystemClock.elapsedRealtime()
-            CaptureDiagnostics.video(app, "${mode.name} / stop requested", recordedMs)
-            current.stop()
-            return
-        }
-        if (!engine.videoReady) return
+    fun startVideo() {
         val recordingMode = mode.name
         val startRequestedAt = SystemClock.elapsedRealtime()
         live.videoStopRequestedAt = null
@@ -538,7 +541,6 @@ fun CameraScreen(
         if (!withAudio) app.toast("Recording without sound (microphone not allowed)")
         val location = if (settings.saveLocation) LocationHelper.lastKnown(app) else null
         recordedMs = 0L
-        if (settings.shutterSound) runCatching { sound.play(MediaActionSound.START_VIDEO_RECORDING) }
         val started = engine.startRecording(withAudio, location) { event ->
             when (event) {
                 is VideoRecordEvent.Start -> CaptureDiagnostics.video(
@@ -563,7 +565,7 @@ fun CameraScreen(
                     live.videoStopRequestedAt = null
                     live.recording = null
                     isRecording = false
-                    if (settings.shutterSound) runCatching { sound.play(MediaActionSound.STOP_VIDEO_RECORDING) }
+                    playSound(MediaActionSound.STOP_VIDEO_RECORDING)
                     if (event.hasError()) {
                         app.toast("The video couldn't be saved")
                     } else {
@@ -577,10 +579,33 @@ fun CameraScreen(
         isRecording = started != null
     }
 
+    fun toggleVideo() {
+        val current = live.recording
+        if (current != null) {
+            if (live.videoStopRequestedAt != null) return
+            live.videoStopRequestedAt = SystemClock.elapsedRealtime()
+            CaptureDiagnostics.video(app, "${mode.name} / stop requested", recordedMs)
+            current.stop()
+            return
+        }
+        if (!engine.videoReady || operationBusy) return
+        if (!settings.shutterSound) return startVideo()
+        playSound(MediaActionSound.START_VIDEO_RECORDING)
+        operationBusy = true
+        scope.launch {
+            // Keeps the start sound out of the video.
+            // shortcut: a fixed wait, as MediaActionSound can't say when it's over; raise it if a phone records the sound.
+            delay(400)
+            operationBusy = false
+            if (engine.videoReady && owner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) startVideo()
+        }
+    }
+
     fun toggleTimelapse() {
         val running = live.timelapse.getAndSet(null)
         if (running != null) {
             val stopRequestedAt = SystemClock.elapsedRealtime()
+            playSound(MediaActionSound.STOP_VIDEO_RECORDING)
             isRecording = false
             operationBusy = true
             scope.launch {
@@ -594,6 +619,7 @@ fun CameraScreen(
                 if (uri != null) last = MediaItem(uri, true) else app.toast("Too short: keep recording a little longer")
             }
         } else if (engine.bound && !operationBusy) {
+            playSound(MediaActionSound.START_VIDEO_RECORDING)
             tlFrames = 0
             live.timelapse.set(
                 TimelapseRecorder(app, settings.timelapseIntervalMs.toLong()) { count ->

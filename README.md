@@ -168,7 +168,8 @@ The webcam app lives in [desktop](desktop). It uses Electron and a JavaScript po
 | Night | Merges up to 12 frames and brightens dark scenes. Keep the computer still |
 | Video | MP4 (WebM where MP4 isn't available) with sound |
 
-It also has a camera picker, timer, grid and mirrored preview. Shortcuts: Space (shutter), T, G, M.
+It also has a camera picker, timer, grid, mirrored preview, and photo and video sounds that can be turned off.
+Shortcuts: Space (shutter), T, G, M, S.
 Files go to `BeyondCamera` in your Pictures and Videos folders. The app blocks all network requests.
 Pro, Portrait, HDR, Scan, Dual and Time-lapse are phone-only for now.
 

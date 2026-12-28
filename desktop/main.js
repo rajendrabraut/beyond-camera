@@ -9,10 +9,12 @@ const FILES = {
   '/style.css': ['style.css', 'text/css'],
   '/app.js': ['app.js', 'text/javascript'],
   '/worker.js': ['worker.js', 'text/javascript'],
-  '/engine.js': ['engine.js', 'text/javascript']
+  '/engine.js': ['engine.js', 'text/javascript'],
+  '/sounds.js': ['sounds.js', 'text/javascript']
 }
 const CSP = "default-src 'none'; script-src 'self'; style-src 'self'; img-src blob:; worker-src 'self'; base-uri 'none'; form-action 'none'"
 const MAX_BYTES = 256 * 1024 * 1024
+const NO_PICTURE = 2048 // bytes; a video file smaller than this is only a header
 
 let win = null
 let recording = null // { stream, file }
@@ -61,13 +63,18 @@ function handle(channel, action) {
   })
 }
 
+/** Closes the recording and returns its name, or null when there was none or it held no picture. */
 function endVideo() {
   if (!recording) return null
   const { stream, file } = recording
   recording = null
   return new Promise((resolve, reject) => {
     stream.once('error', reject)
-    stream.end(() => resolve(path.basename(file)))
+    stream.end(() => {
+      const empty = stream.bytesWritten < NO_PICTURE
+      if (empty) fs.rmSync(file, { force: true })
+      resolve(empty ? null : path.basename(file))
+    })
   })
 }
 
