@@ -8,3 +8,7 @@
 5. `engine/BurstEngine` aligns, merges and finishes; `engine/GrainFilter` measures and removes grain.
 
 `ios/` is a separate native app without the burst engine.
+
+`desktop/` is the Windows and Linux app: `main.js` (window, saving, offline and permission rules), `renderer/app.js`
+(camera, shutter, video), `renderer/worker.js` (runs the engine off the interface thread) and `renderer/engine.js` (the
+engine port). Change tuning in both `EngineTuning.kt` and `engine.js`.

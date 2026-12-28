@@ -1,0 +1,31 @@
+appId: com.beyond.camera.desktop
+productName: Beyond Camera
+copyright: Rajendra Raut
+files: [main.js, preload.js, renderer/**]
+icon: renderer/icon.png
+electronLanguages: [en-US]
+directories:
+  output: dist
+electronFuses:
+  runAsNode: false
+  enableNodeOptionsEnvironmentVariable: false
+  enableNodeCliInspectArguments: false
+  onlyLoadAppFromAsar: true
+  grantFileProtocolExtraPrivileges: false
+win:
+  target: [nsis, portable]
+nsis:
+  oneClick: true
+  perMachine: false
+  artifactName: BeyondCamera-windows-x64-setup.${ext}
+portable:
+  artifactName: BeyondCamera-windows-x64-portable.${ext}
+linux:
+  target: [AppImage, deb]
+  category: Photography
+  executableName: beyond-camera
+  synopsis: Offline webcam app with multi-frame noise reduction
+appImage:
+  artifactName: BeyondCamera-linux-x86_64.${ext}
+deb:
+  artifactName: BeyondCamera-linux-amd64.${ext}

@@ -1,7 +1,7 @@
 name: Android build
 
 # Builds debug + release APKs on every push / pull request to main and on demand.
-# A version tag publishes the signed update and the separately installable debug build.
+# A version tag publishes the signed update, the separately installable debug build and the desktop packages.
 #
 # Release signing uses these repository secrets (Settings > Secrets and variables > Actions):
 #   BC_KEYSTORE_B64      base64 of the release .jks file
@@ -171,9 +171,12 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
+  desktop:
+    uses: ./.github/workflows/desktop.yml
+
   release:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: build
+    needs: [build, desktop]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -181,10 +184,11 @@ jobs:
       - name: Check out release notes
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Download APKs
+      - name: Download the Android, Windows and Linux packages
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: BeyondCamera-${{ needs.build.outputs.version }}-apks
+          pattern: BeyondCamera-*
+          merge-multiple: true
           path: dist
 
       - name: Publish GitHub Release
