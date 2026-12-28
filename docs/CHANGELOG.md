@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.2.0.0
+
+- New desktop app for Windows and Linux: Photo, Night and Video from a webcam, using a port of the image engine.
+- GitHub Actions builds, installs and tests the desktop packages, and publishes them with the Android files.
+
 ## 1.1.1.0
 
 - Night and dim-light photos: far less grain, more texture, better merging.

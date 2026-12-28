@@ -148,6 +148,9 @@ Starting with 1.0.1.0, the GitHub debug download is named `-diagnostics.apk`, an
 with the same signing certificate as the earlier diagnostics download.
 GitHub also publishes a `-release.aab` for store submission.
 
+For a PC, install `-windows-x64-setup.exe` (or run `-windows-x64-portable.exe`) on Windows, and
+`-linux-amd64.deb` (Debian, Ubuntu, Mint) or `-linux-x86_64.AppImage` on Linux.
+
 ## iOS build
 
 The native iOS 16+ camera lives in [ios](ios). It captures photos and videos and saves them
@@ -155,11 +158,36 @@ to Apple Photos. On a Mac, install Xcode and XcodeGen, run `xcodegen generate` i
 then open `BeyondCamera.xcodeproj`. Select your Apple development team to run on a physical device.
 The iOS GitHub workflow compiles the device build and launches the simulator build.
 
+## Desktop (Windows and Linux)
+
+The webcam app lives in [desktop](desktop). It uses Electron and a JavaScript port of the Android image engine.
+
+| Mode | What it does |
+|---|---|
+| Photo | Merges 4 webcam frames to reduce noise, then finishes the photo |
+| Night | Merges up to 12 frames and brightens dark scenes. Keep the computer still |
+| Video | MP4 (WebM where MP4 isn't available) with sound |
+
+It also has a camera picker, timer, grid and mirrored preview. Shortcuts: Space (shutter), T, G, M.
+Files go to `BeyondCamera` in your Pictures and Videos folders. The app blocks all network requests.
+Pro, Portrait, HDR, Scan, Dual and Time-lapse are phone-only for now.
+
+```bash
+cd desktop
+npm ci
+npm start        # run it
+npm test         # image engine tests
+npm run smoke    # drive the real app with a simulated webcam
+npm run dist     # build packages for this system into desktop/dist
+```
+
+The desktop packages are not code-signed, so Windows shows a SmartScreen warning on first start.
+
 ## Versioning
 
-Four-part Android versions use `a.b.c.d` (current: `1.1.1.0`).
-The Android version code is `a*10000000 + b*1000000 + c*1000 + d` (`1.1.1.0` = `11001000`).
-The iOS marketing version is `1.1.1`.
+Four-part Android versions use `a.b.c.d` (current: `1.2.0.0`).
+The Android version code is `a*10000000 + b*1000000 + c*1000 + d` (`1.2.0.0` = `12000000`).
+The iOS and desktop version is `1.2.0`. The desktop build fails if it doesn't match the Android version.
 
 ## Tech stack
 
@@ -172,6 +200,7 @@ The iOS marketing version is `1.1.1`.
 | Compose BOM | 2024.10.01 |
 | ZXing core | 3.5.3 |
 | ML Kit selfie segmentation | 16.0.0-beta6 |
+| Electron (desktop) | 45.8.2 |
 
 ## Credits
 

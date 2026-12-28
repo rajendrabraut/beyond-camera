@@ -10,3 +10,6 @@ Phone checklist (not yet done):
 4. Night with a person walking: no ghost trail.
 5. Night, then switch to Photo: the preview returns to normal speed and brightness.
 6. Night with flash on still fires the flash.
+Desktop: `npm test` covers the engine. `npm run smoke` drives the real app with a simulated webcam; CI runs it on the
+installed Windows and Linux packages. Still to do with a real webcam: Photo, Night in a dark room, a video with sound,
+unplugging the camera, and a camera that another app is using.

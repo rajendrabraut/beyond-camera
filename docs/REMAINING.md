@@ -7,3 +7,7 @@
 - Lint: 37 warnings, no errors; most are newer library versions.
 - HDR still uses one frame.
 - Processing time and memory on a phone are not measured; the grain filter and extra frames add background work.
+- Desktop: not tried with a real webcam. Not code-signed, so Windows shows a warning. No Pro, Portrait, HDR, Scan, Dual or
+  Time-lapse.
+- Android: fine texture that fills the whole picture is measured as noise and softened slightly (about 1.5 of 255 levels
+  on a test pattern). Desktop avoids this by comparing two frames; Android could do the same for merged photos.
