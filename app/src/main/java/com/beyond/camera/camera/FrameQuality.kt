@@ -21,6 +21,9 @@ internal class FrameQuality private constructor(
     fun isClearlySharperThan(other: FrameQuality): Boolean =
         detail > other.detail + maxOf(samples.size, other.detail / 4)
 
+    /** For throwing a photo away: only a heavy smear counts, since the other one has far more pixels. */
+    fun isFarSharperThan(other: FrameQuality): Boolean = detail > other.detail * 2 + samples.size
+
     /** Share of the frame that is blown out (near white). */
     fun clippedShare(): Float = samples.count { it >= 240 }.toFloat() / samples.size.coerceAtLeast(1)
 

@@ -31,6 +31,14 @@ class FrameQualityTest {
         assertFalse(measured.isClearlySharperThan(clean))
     }
 
+    @Test
+    fun onlyAHeavySmearCountsAsFarLessSharp() {
+        val sharp = stripedFrame(0)
+        assertTrue(sharp.isFarSharperThan(stripedFrame(5)))
+        assertFalse(sharp.isFarSharperThan(sharp))
+        assertFalse(stripedFrame(5).isFarSharperThan(sharp))
+    }
+
     private fun stripedFrame(blurRadius: Int): FrameQuality {
         val pixels = ByteArray(WIDTH * HEIGHT) { i ->
             val x = i % WIDTH

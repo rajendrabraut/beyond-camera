@@ -20,3 +20,7 @@ liveclips-keystore.properties
 # OS
 .DS_Store
 Thumbs.db
+
+# Desktop app
+node_modules/
+/desktop/dist/
