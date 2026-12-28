@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.3.0.0
+
+- Photo and video sounds: loaded ahead of time on Android and added to time-lapse, new on desktop, video sounds on iOS.
+- Desktop: a recording stopped almost at once is no longer empty, and a photo finishing while a video starts can no longer
+  lose the video.
+- Newer `tar` in the desktop build tools (security fixes); Gradle's download is checked against its fingerprint.
+
 ## 1.2.0.0
 
 - New desktop app for Windows and Linux: Photo, Night and Video from a webcam, using a port of the image engine.
