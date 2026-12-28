@@ -1,9 +1,9 @@
 # Remaining
 
 - Phone checks in [TESTING](TESTING.md).
-- iOS change has not been compiled: the iOS job for `v1.1.1.0` never got a Mac runner. A pull request into `main` runs it
-  again. It then needs a check on an iPhone.
-- `agent/clearer-photos` is not merged into `main`.
+- iOS: 1.2.0 compiles and starts in the simulator, but has not been tried on an iPhone. The video start and stop sounds
+  on `agent/camera-sounds` are not compiled yet; a pull request into `main` compiles them.
+- Android: a video starts 0.4 s after the tap so its start sound isn't recorded. Check on a phone that this is enough.
 - Lint: 37 warnings, no errors; most are newer library versions.
 - HDR still uses one frame.
 - Processing time and memory on a phone are not measured; the grain filter and extra frames add background work.

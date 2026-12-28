@@ -1,3 +1,5 @@
+import { SOUNDS } from './sounds.js'
+
 const $ = id => document.getElementById(id)
 const video = $('preview')
 const FRAMES = { photo: 4, night: 12 }
@@ -12,6 +14,7 @@ let pending = 0
 let timer = 0
 let countdown = null
 let recorder = null
+let stopVideo = null
 let lastKind = 'pictures'
 
 // ---- Camera ----
@@ -60,6 +63,26 @@ async function listCameras(current) {
   $('camera').replaceChildren(...cameras.map((c, i) => new Option(c.label.replace(/ \([0-9a-f]{4}:[0-9a-f]{4}\)$/, '') || `Camera ${i + 1}`, c.deviceId, false, c.deviceId === current)))
 }
 
+// ---- Sounds ----
+
+/** Plays a camera sound unless sounds are off; resolves when it's over. */
+async function play(name) {
+  if ($('sound').ariaPressed !== 'true') return
+  try {
+    // Closed after each sound: an open audio output keeps the computer from sleeping.
+    const audio = new AudioContext()
+    const samples = SOUNDS[name](audio.sampleRate)
+    const buffer = audio.createBuffer(1, samples.length, audio.sampleRate)
+    buffer.copyToChannel(samples, 0)
+    const source = audio.createBufferSource()
+    source.buffer = buffer
+    source.connect(audio.destination)
+    source.start()
+    setTimeout(() => audio.close(), buffer.duration * 1000 + 1000)
+    await new Promise(done => setTimeout(done, (buffer.duration + audio.baseLatency) * 1000 + 100))
+  } catch {} // a sound must never stop a photo or video
+}
+
 // ---- Photo and Night ----
 
 const worker = new Worker('/worker.js', { type: 'module' })
@@ -98,16 +121,17 @@ async function grab(count) {
 
 async function takePhoto() {
   const night = mode === 'night'
-  busy = true
+  let grabbing = busy = true
   pending++
   refresh()
   try {
     if (night) note('Hold still')
     const frames = await grab(Math.min(FRAMES[mode], Math.max(4, Math.floor(MAX_BURST / (video.videoWidth * video.videoHeight)))))
+    play('photo')
     $('flash').className = ''
     void $('flash').offsetWidth // restarts the animation
     $('flash').className = 'on'
-    busy = false
+    grabbing = busy = false
     note(night ? 'Finishing the photo' : '')
     refresh()
     const id = nextJob++
@@ -121,7 +145,7 @@ async function takePhoto() {
   } catch (error) {
     note(`Couldn’t save the photo. ${reason(error)}`)
   } finally {
-    busy = false
+    if (grabbing) busy = false // otherwise it may belong to a newer photo or video
     pending--
     refresh()
   }
@@ -129,29 +153,35 @@ async function takePhoto() {
 
 // ---- Video ----
 
+const STARTED = 500 // bytes; the recorder writes its full header once the first picture is encoded
+
 const FORMATS = ['video/mp4;codecs=avc1.640028,mp4a.40.2', 'video/mp4;codecs=avc1.640028,opus', 'video/webm;codecs=vp9,opus', 'video/webm;codecs=vp8,opus']
 
 async function startVideo() {
   busy = true
   refresh()
-  let sound = null
+  let mic = null
   try {
-    sound = await navigator.mediaDevices.getUserMedia({ audio: true }).catch(() => null)
-    const tracks = [...stream.getVideoTracks(), ...(sound?.getAudioTracks() ?? [])]
+    await play('start') // first, so the microphone doesn't record it
+    mic = await navigator.mediaDevices.getUserMedia({ audio: true }).catch(() => null)
+    const tracks = [...stream.getVideoTracks(), ...(mic?.getAudioTracks() ?? [])]
     const mimeType = FORMATS.find(f => MediaRecorder.isTypeSupported(f))
     const current = new MediaRecorder(new MediaStream(tracks), { mimeType, videoBitsPerSecond: 10_000_000 })
     await beyond.startVideo(current.mimeType.includes('mp4') ? 'mp4' : 'webm')
     let writes = Promise.resolve()
     let failure = null
+    let size = 0
     current.ondataavailable = ({ data }) => {
       if (!data.size) return
+      size += data.size
       writes = writes.then(async () => beyond.videoData(await data.arrayBuffer())).catch(error => {
         failure ??= error
         if (current.state !== 'inactive') current.stop()
       })
     }
     current.onstop = async () => {
-      sound?.getTracks().forEach(t => t.stop())
+      play('stop')
+      mic?.getTracks().forEach(t => t.stop())
       clearInterval(clock)
       $('clock').textContent = ''
       busy = true
@@ -161,7 +191,7 @@ async function startVideo() {
         await writes
         const name = await beyond.endVideo()
         showLast('videos')
-        note(failure ? `Recording stopped early. ${reason(failure)}` : `Saved ${name}`)
+        note(failure ? `Recording stopped early. ${reason(failure)}` : name ? `Saved ${name}` : 'The camera sent no video. Try again.')
       } catch (error) {
         note(`Couldn’t save the video. ${reason(error)}`)
       }
@@ -170,7 +200,17 @@ async function startVideo() {
     }
     current.start(1000)
     recorder = current
-    note(sound ? '' : 'No microphone, recording without sound')
+    stopVideo = async () => {
+      busy = true
+      refresh()
+      note('Finishing the video')
+      // The first picture can take a few seconds to encode; stopping before it would leave an empty video.
+      for (const end = Date.now() + 8000; size < STARTED && Date.now() < end && current.state !== 'inactive';) {
+        await new Promise(done => setTimeout(done, 100))
+      }
+      if (current.state !== 'inactive') current.stop()
+    }
+    note(mic ? '' : 'No microphone, recording without sound')
     const began = Date.now()
     const tick = () => {
       const s = ((Date.now() - began) / 1000) | 0
@@ -179,7 +219,7 @@ async function startVideo() {
     const clock = setInterval(tick, 500)
     tick()
   } catch (error) {
-    sound?.getTracks().forEach(t => t.stop())
+    mic?.getTracks().forEach(t => t.stop())
     await beyond.endVideo().catch(() => {})
     note(`Couldn’t start recording. ${reason(error)}`)
   }
@@ -221,7 +261,7 @@ function refresh() {
 
 function press() {
   if ($('shutter').disabled) return
-  if (recorder) return recorder.stop()
+  if (recorder) return stopVideo()
   if (countdown) {
     clearInterval(countdown)
     countdown = null
@@ -253,7 +293,7 @@ function toggle(id) {
   const on = $(id).ariaPressed !== 'true'
   $(id).ariaPressed = String(on)
   if (id === 'grid') $('lines').hidden = !on
-  else $('view').classList.toggle('mirror', on)
+  else if (id === 'mirror') $('view').classList.toggle('mirror', on)
 }
 
 function cycleTimer() {
@@ -268,12 +308,13 @@ $('retry').onclick = () => openCamera()
 $('timer').onclick = cycleTimer
 $('grid').onclick = () => toggle('grid')
 $('mirror').onclick = () => toggle('mirror')
+$('sound').onclick = () => toggle('sound')
 $('last').onclick = () => beyond.openFolder(lastKind)
 $('modes').onclick = ({ target }) => { if (target.dataset.mode) setMode(target.dataset.mode) }
 navigator.mediaDevices.ondevicechange = () => (stream ? listCameras(stream.getVideoTracks()[0].getSettings().deviceId) : openCamera())
 addEventListener('keydown', event => {
   if (event.repeat || event.ctrlKey || event.altKey || event.metaKey || event.target.tagName === 'SELECT') return
-  const action = { ' ': press, t: cycleTimer, g: () => toggle('grid'), m: () => toggle('mirror') }[event.key.toLowerCase()]
+  const action = { ' ': press, t: cycleTimer, g: () => toggle('grid'), m: () => toggle('mirror'), s: () => toggle('sound') }[event.key.toLowerCase()]
   if (!action) return
   event.preventDefault()
   action()
