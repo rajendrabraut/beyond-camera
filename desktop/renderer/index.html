@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Beyond Camera</title>
+  <link rel="stylesheet" href="/style.css">
+  <script type="module" src="/app.js"></script>
+</head>
+<body>
+  <header>
+    <select id="camera" aria-label="Camera"></select>
+    <span id="size"></span>
+    <span class="space"></span>
+    <button id="timer" title="Timer (T)">Timer off</button>
+    <button id="grid" title="Grid (G)" aria-pressed="false">Grid</button>
+    <button id="mirror" title="Mirror the preview (M). Photos are saved unmirrored." aria-pressed="true">Mirror</button>
+  </header>
+  <main>
+    <div id="view" class="mirror">
+      <video id="preview" autoplay muted playsinline></video>
+      <div id="lines" hidden></div>
+    </div>
+    <div id="count" role="status"></div>
+    <div id="flash"></div>
+    <div id="problem" role="alert" hidden><p></p><button id="retry">Try again</button></div>
+    <p id="note" role="status"></p>
+  </main>
+  <footer>
+    <nav id="modes" role="radiogroup" aria-label="Mode">
+      <button role="radio" data-mode="photo" aria-checked="true">Photo</button>
+      <button role="radio" data-mode="night" aria-checked="false">Night</button>
+      <button role="radio" data-mode="video" aria-checked="false">Video</button>
+    </nav>
+    <div id="controls">
+      <button id="last" title="Open the folder" aria-label="Open the folder"></button>
+      <button id="shutter" title="Space" aria-label="Take photo" disabled><i></i></button>
+      <span id="clock"></span>
+    </div>
+  </footer>
+</body>
+</html>

@@ -1,0 +1,89 @@
+name: Desktop build
+
+# Windows and Linux packages. Called by android.yml, so every push, pull request and release tag builds them.
+# Each package is installed on the runner and driven with a simulated webcam before it is kept.
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+        working-directory: desktop
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: desktop/package-lock.json
+
+      - name: Version must match the Android app
+        run: |
+          version=$(sed -n 's/^ *versionName *= *"\([^"]*\)".*/\1/p' ../app/build.gradle.kts | head -n 1)
+          desktop=$(node -p "require('./package.json').version")
+          if [ -z "$version" ] || [ "${version%.*}" != "$desktop" ]; then
+            echo "::error::desktop/package.json is $desktop, but the app is $version"
+            exit 1
+          fi
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+
+      - name: Install build tools
+        run: npm ci --no-audit --no-fund
+
+      - name: Test the image engine
+        run: npm test
+
+      - name: Build the packages
+        run: npm run dist
+
+      - name: Install and test the Windows app
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Start-Process dist/BeyondCamera-windows-x64-setup.exe -ArgumentList /S -Wait
+          $app = Get-ChildItem "$env:LOCALAPPDATA/Programs" -Recurse -Filter "Beyond Camera.exe" | Select-Object -First 1
+          if (-not $app) { throw "The installer did not install the app" }
+          node test/smoke.mjs $app.FullName
+          if ($LASTEXITCODE) { exit 1 }
+          node test/smoke.mjs (Resolve-Path dist/BeyondCamera-windows-x64-portable.exe)
+
+      - name: Install and test the Linux app
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq xvfb ./dist/BeyondCamera-linux-amd64.deb > /dev/null
+          xvfb-run -a node test/smoke.mjs "$(command -v beyond-camera)"
+          APPIMAGE_EXTRACT_AND_RUN=1 xvfb-run -a node test/smoke.mjs "$PWD/dist/BeyondCamera-linux-x86_64.AppImage"
+
+      - name: Name the packages
+        run: |
+          mkdir release
+          for f in dist/BeyondCamera-*.{exe,AppImage,deb}; do
+            [ -f "$f" ] || continue
+            name=$(basename "$f")
+            mv "$f" "release/BeyondCamera-$VERSION-${name#BeyondCamera-}"
+          done
+          ls -l release
+
+      - name: Upload the packages
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: BeyondCamera-desktop-${{ runner.os }}
+          path: desktop/release/*
+          if-no-files-found: error
+          retention-days: 30

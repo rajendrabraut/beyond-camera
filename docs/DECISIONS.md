@@ -1,0 +1,11 @@
+# Decisions
+
+- **2026-12-22** Own grain filter in plain Kotlin instead of an image library: no new dependency, unit testable.
+- **2026-12-22** Prefer 15 fps over slower ranges in dim light: a darker frame can be brightened, a smeared one can't be fixed.
+- **2026-12-22** Released as 1.1.1.0, code 11001000. The documented formula used b*100000, but 1.1.0.0 shipped as
+  11000000, so following it would have produced codes that phones reject as downgrades. It is now b*1000000.
+- **2026-12-28** The desktop app uses Electron: CameraX and AVFoundation don't run on a PC, and Chromium handles webcams and
+  recording the same way on Windows and Linux. The engine is a JavaScript port with no runtime dependencies.
+- **2026-12-28** `android.yml` calls `desktop.yml`, so one tag publishes one release and nothing ships if a desktop package fails.
+- **2026-12-28** On desktop, grain is also measured between two frames of the burst, because texture that fills a picture
+  looks like noise in a single frame.

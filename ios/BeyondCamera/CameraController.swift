@@ -76,6 +76,7 @@ final class CameraController: NSObject, ObservableObject {
                 self.session.addInput(oldInput)
             }
             self.session.commitConfiguration()
+            self.preferBestPhotos()
         }
     }
 
@@ -140,7 +141,10 @@ final class CameraController: NSObject, ObservableObject {
                 return
             }
             let settings = AVCapturePhotoSettings(format: [AVVideoCodecKey: AVVideoCodecType.jpeg])
-            settings.photoQualityPrioritization = .speed
+            // Lets iOS merge frames in dim light instead of returning one quick, noisy frame.
+            settings.photoQualityPrioritization = self.photos.maxPhotoQualityPrioritization
+            let size = self.photos.maxPhotoDimensions
+            if size.width > 0 { settings.maxPhotoDimensions = size }
             self.configure(self.photos.connection(with: .video), orientation)
             self.pendingPhotos.insert(settings.uniqueID)
             let now = Int64(Date().timeIntervalSince1970 * 100)
@@ -193,6 +197,7 @@ final class CameraController: NSObject, ObservableObject {
                 return
             }
             session.addOutput(photos)
+            photos.maxPhotoQualityPrioritization = .quality
             guard session.canAddOutput(movies) else {
                 session.removeOutput(photos)
                 session.removeInput(input)
@@ -202,12 +207,21 @@ final class CameraController: NSObject, ObservableObject {
             session.addOutput(movies)
             videoInput = input
         }
+        // After the configuration above is committed: committing can change the camera's active format.
+        preferBestPhotos()
         if !session.isRunning { session.startRunning() }
         DispatchQueue.main.async {
             self.ready = true
             self.status = nil
             self.permissionDenied = false
         }
+    }
+
+    /// Uses the largest photo size the current camera format offers; the default is only video-sized.
+    private func preferBestPhotos() {
+        guard let sizes = videoInput?.device.activeFormat.supportedMaxPhotoDimensions,
+              let largest = sizes.max(by: { Int($0.width) * Int($0.height) < Int($1.width) * Int($1.height) }) else { return }
+        photos.maxPhotoDimensions = largest
     }
 
     private func makeInput(_ position: AVCaptureDevice.Position) -> AVCaptureDeviceInput? {
