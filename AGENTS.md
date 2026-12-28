@@ -9,4 +9,9 @@
   into `main` once its builds pass. Then tell the owner in a line what was done.
 - Ask the owner first only for tags and releases, force pushes, rewriting history, deleting branches or files, and
   changes to repository settings, access or secrets.
+- Search the web and read GitHub or other code without asking. Reading is fine; before using anything from outside (a
+  repository, package, action, download or link), check it for security risks to the project and the owner's PC: who
+  publishes it, known vulnerabilities, install scripts, hidden downloads or network use, and permissions it wants.
+  Don't run it before that check. Fix or avoid any risk you find, tell the owner what it was and what was done, and
+  let them decide whether to proceed. Ask before installing anything new on the PC.
 - State: [docs/HANDOFF.md](docs/HANDOFF.md), [docs/REMAINING.md](docs/REMAINING.md).
