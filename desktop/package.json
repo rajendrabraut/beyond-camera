@@ -1,7 +1,7 @@
 {
   "name": "beyond-camera",
   "productName": "Beyond Camera",
-  "version": "1.2.0",
+  "version": "1.3.0",
   "description": "Offline webcam app with multi-frame noise reduction",
   "homepage": "https://github.com/rajendrabraut/beyond-camera",
   "author": "Rajendra Raut <253550240+rajendrabraut@users.noreply.github.com>",
