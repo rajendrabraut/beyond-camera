@@ -1,8 +1,9 @@
 # Remaining
 
 - Phone checks in [TESTING](TESTING.md).
-- iOS: 1.2.0 compiles and starts in the simulator, but has not been tried on an iPhone. The video start and stop sounds
-  on `agent/camera-sounds` are not compiled yet; a pull request into `main` compiles them.
+- iOS: compiles and starts in the simulator, but has not been tried on an iPhone.
+- Desktop build tools: 7 moderate known vulnerabilities (`npm audit`) wait for a newer electron-builder. None are in the
+  packaged app. Remove the `tar` override once electron-builder asks for tar 8.0.2 or newer.
 - Android: a video starts 0.4 s after the tap so its start sound isn't recorded. Check on a phone that this is enough.
 - Lint: 37 warnings, no errors; most are newer library versions.
 - HDR still uses one frame.
