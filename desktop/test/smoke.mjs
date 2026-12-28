@@ -62,10 +62,13 @@ try {
   await send('Runtime.enable')
 
   await until('the camera', ready)
+  // Someone typing or clicking while the window is in front must not take extra photos.
+  await js("for (const type of ['keydown', 'click']) addEventListener(type, event => event.isTrusted && event.stopImmediatePropagation(), true)")
   console.log('camera:', await js("document.getElementById('size').textContent"))
   assert.equal(await js("fetch('https://example.com/').then(() => 'online', () => 'blocked')"), 'blocked')
   assert.equal(await js('typeof require + typeof process'), 'undefinedundefined')
 
+  await js("window.played = 0; const start = AudioBufferSourceNode.prototype.start; AudioBufferSourceNode.prototype.start = function () { played++; return start.call(this) }")
   for (const [index, name] of ['photo', 'night'].entries()) {
     await mode(name)
     await until('the shutter', ready)
@@ -84,12 +87,16 @@ try {
   await until('the shutter', ready)
   await press()
   await until('recording', () => js("document.body.classList.contains('recording')"))
-  await sleep(3000)
+  await sleep(200) // stopping almost at once must still give a real video
   await press()
   await until('the video to be saved', async () => /^Saved BYND_VID/.test(await note()))
   const [clip] = readdirSync(saved).filter(f => f.startsWith('BYND_VID'))
   console.log('video:', clip, statSync(join(saved, clip)).size, 'bytes')
   assert.ok(statSync(join(saved, clip)).size > 20000)
+
+  assert.equal(await js('played'), 4, 'sounds: photo, night, recording start and stop')
+  await js("document.getElementById('sound').click()")
+  assert.equal(await js("document.getElementById('sound').ariaPressed"), 'false')
 
   const shot = await send('Page.captureScreenshot', { format: 'png' })
   writeFileSync(join(work, 'window.png'), Buffer.from(shot.result.data, 'base64'))

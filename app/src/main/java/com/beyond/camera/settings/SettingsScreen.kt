@@ -137,7 +137,7 @@ fun SettingsScreen(onBack: () -> Unit) {
                         )
                     }
                 }
-                SwitchRow("Shutter sound", null, s.shutterSound) { s.shutterSound = it }
+                SwitchRow("Camera sounds", "Photo click, and video start and stop", s.shutterSound) { s.shutterSound = it }
                 val folder = s.captureFolder.ifEmpty { "BeyondCamera" }
                 InfoRow("Save folder", "Pictures/$folder and Movies/$folder")
                 ActionRow("Change save folder") { folderInput = s.captureFolder }
