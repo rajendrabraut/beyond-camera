@@ -89,7 +89,7 @@ fn falloff() -> Falloff {
 /// Adds the frame's samples around (u, v), the nearest ones most.
 #[allow(clippy::too_many_arguments)]
 fn gather(px: &[u8], w: usize, h: usize, u: f32, v: f32, trust: f32, falloff: &Falloff, sum: &mut [f32; 4]) {
-    let (cx, cy) = ((u + 0.5).floor() as i32, (v + 0.5).floor() as i32);
+    let (cx, cy) = ((u + 1.5) as i32 - 1, (v + 1.5) as i32 - 1); // rounds; positions are never below -1
     let near = |at: f32, middle: i32| falloff[(((at - middle as f32 + 0.5) * STEPS as f32 + 0.5) as usize).min(STEPS)];
     let (across, down) = (near(u, cx), near(v, cy));
     for (o, down) in (-1..=1).zip(down) {
@@ -152,8 +152,10 @@ fn follow(a: &Luma, b: &Luma, start: (i32, i32)) -> Option<Warp> {
     let mut warp = Warp([start.0 as f32, 0.0, 0.0, start.1 as f32, 0.0, 0.0]);
     let size = a.w.max(a.h) as f32;
     let mut inliers = 0.0;
+    // About as many points for a large picture as for a small one: more take time without following it better.
+    let sparse = ((a.w * a.h) as f32 / 60_000.0).sqrt() as usize;
     for round in 0..12 {
-        let step = if round < 6 { 5 } else { 3 };
+        let step = sparse.max(if round < 6 { 5 } else { 3 });
         let tolerance = if round < 4 { 40.0 } else { 14.0 };
         let mut ata = [[0f64; 7]; 6];
         let (mut n, mut used) = (0u32, 0u32);
