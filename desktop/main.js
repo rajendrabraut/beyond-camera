@@ -10,16 +10,18 @@ const FILES = {
   '/app.js': ['app.js', 'text/javascript'],
   '/worker.js': ['worker.js', 'text/javascript'],
   '/engine.js': ['engine.js', 'text/javascript'],
-  '/sounds.js': ['sounds.js', 'text/javascript']
+  '/engine.wasm': ['engine.wasm', 'application/wasm'],
+  '/sounds.js': ['sounds.js', 'text/javascript'],
+  '/webm.js': ['webm.js', 'text/javascript']
 }
-const CSP = "default-src 'none'; script-src 'self'; style-src 'self'; img-src blob:; worker-src 'self'; base-uri 'none'; form-action 'none'"
+const CSP = "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self'; style-src 'self'; img-src blob:; worker-src 'self'; base-uri 'none'; form-action 'none'"
 const MAX_BYTES = 256 * 1024 * 1024
 const NO_PICTURE = 2048 // bytes; a video file smaller than this is only a header
 
 let win = null
 let recording = null // { stream, file }
 
-protocol.registerSchemesAsPrivileged([{ scheme: 'app', privileges: { standard: true, secure: true } }])
+protocol.registerSchemesAsPrivileged([{ scheme: 'app', privileges: { standard: true, secure: true, supportFetchAPI: true } }])
 
 // ---- Saving ----
 

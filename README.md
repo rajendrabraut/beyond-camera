@@ -26,7 +26,7 @@ When the stream has no recent frame, Photo requests a hardware still. On compati
 Photo enables optical stabilization and limits how slow the shutter may get. JPEG encoding and HDR finishing run afterward. Pro, Portrait and Night
 use maximum-quality still capture.
 
-The app's own engine (`engine/BurstEngine.kt`) was written from scratch, following openly published
+The app's own engine (`engine/`, in Rust) was written from scratch, following openly published
 methods (no code copied):
 
 - **Burst alignment** after Google's HDR+ paper and its open analysis by Monod, Delon and Veit
@@ -160,18 +160,23 @@ The iOS GitHub workflow compiles the device build and launches the simulator bui
 
 ## Desktop (Windows and Linux)
 
-The webcam app lives in [desktop](desktop). It uses Electron and a JavaScript port of the Android image engine.
+The webcam app lives in [desktop](desktop). It uses Electron and the same Rust image engine as the Android app,
+built as WebAssembly. Building it needs Rust with the `wasm32-unknown-unknown` target.
 
 | Mode | What it does |
 |---|---|
 | Photo | Merges 4 webcam frames to reduce noise, then finishes the photo |
+| HDR | Combines a normal, a darker and a brighter picture; without exposure control, it merges 4 frames and evens out the light |
+| Pro | Shutter, ISO, white balance, focus and more, as far as the webcam allows; saves the camera's own picture |
+| Time-lapse | A picture every 0.5, 1, 2 or 5 seconds, played at 30 per second (WebM) |
+| Dual | Video from two cameras, the second one in the corner; shown when two are connected |
 | Night | Merges up to 12 frames and brightens dark scenes. Keep the computer still |
 | Video | MP4 (WebM where MP4 isn't available) with sound |
 
 It also has a camera picker, timer, grid, mirrored preview, and photo and video sounds that can be turned off.
 Shortcuts: Space (shutter), T, G, M, S.
 Files go to `BeyondCamera` in your Pictures and Videos folders. The app blocks all network requests.
-Pro, Portrait, HDR, Scan, Dual and Time-lapse are phone-only for now.
+Portrait and Scan are phone-only for now.
 
 ```bash
 cd desktop
@@ -186,9 +191,9 @@ The desktop packages are not code-signed, so Windows shows a SmartScreen warning
 
 ## Versioning
 
-Four-part Android versions use `a.b.c.d` (current: `1.3.0.0`).
-The Android version code is `a*10000000 + b*1000000 + c*1000 + d` (`1.3.0.0` = `13000000`).
-The iOS and desktop version is `1.3.0`. The desktop build fails if it doesn't match the Android version.
+Four-part Android versions use `a.b.c.d` (current: `1.4.0.0`).
+The Android version code is `a*10000000 + b*1000000 + c*1000 + d` (`1.4.0.0` = `14000000`).
+The iOS and desktop version is `1.4.0`. The desktop build fails if it doesn't match the Android version.
 
 ## Tech stack
 

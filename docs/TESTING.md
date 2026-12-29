@@ -1,6 +1,7 @@
 # Testing
 
-`./gradlew :app:testDebugUnitTest` covers exposure planning, grain removal, sharpness checks, orientation and names.
+`./gradlew :app:testDebugUnitTest` covers exposure planning, lens choice, phone rotation, sharpness checks and names.
+`cargo test --profile quick` in `engine/` covers the image engine; add `cargo run --profile quick --example measure` for detail and speed.
 
 Phone checklist (not yet done):
 
@@ -12,6 +13,13 @@ Phone checklist (not yet done):
 6. Night with flash on still fires the flash.
 7. Sounds: a click at the tap; start and stop sounds for video and time-lapse. Play the video: the start sound isn't in it.
    With "Camera sounds" off in Settings, all are silent. Also check the video sounds on an iPhone.
+8. Hold the phone upright, turned left, turned right and upside down; take a photo and a video each way, front and back. All show upright.
+9. HDR on, a room with a bright window: detail both outside and in the room, no double edges. The next photo has normal brightness.
+10. Low-resolution camera (often the front one), daylight, handheld: compare with the phone's own camera app at the same size on screen.
+    Time how long the finished photo takes.
+11. Zoom out below 1x, front and back, on a phone with a separate wide lens; zoom back in; take a photo at each.
+
 Desktop: `npm test` covers the engine. `npm run smoke` drives the real app with a simulated webcam; CI runs it on the
-installed Windows and Linux packages. Still to do with a real webcam: Photo, Night in a dark room, a video with sound,
+installed Windows and Linux packages. Still to do with a real webcam: Photo, HDR with a bright window, each Pro control,
+a long time-lapse, Dual with two webcams, Night in a dark room, a video with sound,
 unplugging the camera, and a camera that another app is using.

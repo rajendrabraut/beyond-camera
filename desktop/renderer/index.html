@@ -20,7 +20,9 @@
     <div id="view" class="mirror">
       <video id="preview" autoplay muted playsinline></video>
       <div id="lines" hidden></div>
+      <video id="inset" autoplay muted playsinline hidden></video>
     </div>
+    <form id="pro" aria-label="Camera controls" hidden></form>
     <div id="count" role="status"></div>
     <div id="flash"></div>
     <div id="problem" role="alert" hidden><p></p><button id="retry">Try again</button></div>
@@ -28,14 +30,18 @@
   </main>
   <footer>
     <nav id="modes" role="radiogroup" aria-label="Mode">
+      <button role="radio" data-mode="pro" aria-checked="false">Pro</button>
       <button role="radio" data-mode="photo" aria-checked="true">Photo</button>
+      <button role="radio" data-mode="hdr" aria-checked="false">HDR</button>
       <button role="radio" data-mode="night" aria-checked="false">Night</button>
       <button role="radio" data-mode="video" aria-checked="false">Video</button>
+      <button role="radio" data-mode="timelapse" aria-checked="false">Time-lapse</button>
+      <button role="radio" data-mode="dual" aria-checked="false" hidden>Dual</button>
     </nav>
     <div id="controls">
       <button id="last" title="Open the folder" aria-label="Open the folder"></button>
       <button id="shutter" title="Space" aria-label="Take photo" disabled><i></i></button>
-      <span id="clock"></span>
+      <span><button id="interval" title="Time between pictures" hidden>1 s</button> <span id="clock"></span></span>
     </div>
   </footer>
 </body>

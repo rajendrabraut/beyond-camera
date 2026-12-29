@@ -13,7 +13,13 @@ header [aria-pressed=true], #timer.on { color: var(--mint); }
 main { position: relative; flex: 1; min-height: 0; display: flex; align-items: center; justify-content: center; background: #000; }
 #view { position: relative; display: flex; max-width: 100%; height: 100%; align-items: center; justify-content: center; }
 video { max-width: 100%; max-height: 100%; display: block; }
-.mirror video { transform: scaleX(-1); }
+.mirror #preview { transform: scaleX(-1); }
+#inset { position: absolute; right: 3%; bottom: 5%; width: 30%; border-radius: 8px; }
+#pro { position: absolute; left: 12px; bottom: 12px; display: grid; grid-template-columns: auto 180px auto; gap: 6px 10px; align-items: center;
+  max-height: calc(100% - 24px); overflow: auto; padding: 12px; background: #121218e6; border-radius: 12px; }
+#pro input { accent-color: var(--teal); }
+#pro output { min-width: 5ch; color: var(--muted); font-variant-numeric: tabular-nums; }
+#pro button, #pro p { grid-column: 1 / -1; margin: 0; }
 #lines { position: absolute; inset: 0; background:
   linear-gradient(#fff6 0 0) 33.33% 0 / 1px 100%, linear-gradient(#fff6 0 0) 66.67% 0 / 1px 100%,
   linear-gradient(#fff6 0 0) 0 33.33% / 100% 1px, linear-gradient(#fff6 0 0) 0 66.67% / 100% 1px; background-repeat: no-repeat; }
@@ -36,7 +42,7 @@ footer { padding: 10px 12px 16px; }
 #shutter:active i { transform: scale(.9); }
 #shutter.busy { border-color: var(--mint) transparent var(--mint) transparent; animation: spin 1s linear infinite; }
 @keyframes spin { to { rotate: 1turn; } }
-.video #shutter i { background: var(--red); }
+:is(.video, .timelapse, .dual) #shutter i { background: var(--red); }
 .recording #shutter i { transform: scale(.5); border-radius: 20%; }
 #clock { color: var(--muted); font-variant-numeric: tabular-nums; }
 .recording #clock { color: var(--red); }

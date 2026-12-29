@@ -28,4 +28,18 @@ The real engine code, run on a PC with simulated shots (known scene, photon and 
 | Daylight | Before | 0.84 | 18.7 | 0.878 |
 | | After | 0.81 | 19.4 | 0.878 |
 
+Low-resolution camera, handheld, 5 frames against one, finished the same way (`engine/examples/measure.rs`). Higher is better:
+
+| Scene | Version | Error (dB) | Detail (0..1) |
+|---|---|---|---|
+| Daylight | One frame | 20.06 | 0.562 |
+| | 5 frames, detail recovered | 21.84 | 0.619 |
+| | Camera with 4 times the pixels, one frame | 24.37 | 0.824 |
+| Indoors | One frame | 22.48 | 0.535 |
+| | 5 frames, detail recovered | 24.39 | 0.618 |
+| | Camera with 4 times the pixels, one frame | 26.03 | 0.758 |
+
+So combining frames narrows the gap to a better camera but doesn't close it. On GitHub's build machine this takes 0.9 s for
+five 2 MP frames and 2.2 s for five 5 MP frames; finishing one 12 MP frame takes 0.3 s. A phone is not measured yet.
+
 Before and after use the same simulated shots. Simulation is not a phone: real results depend on the sensor and the maker's own processing.
