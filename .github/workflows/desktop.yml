@@ -45,6 +45,9 @@ jobs:
       - name: Install build tools
         run: npm ci --no-audit --no-fund
 
+      - name: Set up Rust for the image engine
+        run: rustup target add wasm32-unknown-unknown
+
       - name: Test the image engine
         run: npm test
 

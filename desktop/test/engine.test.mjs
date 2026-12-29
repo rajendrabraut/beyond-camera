@@ -1,6 +1,10 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { measureNoise, nightGain, process, removeGrain, TUNING } from '../renderer/engine.js'
+import { readFileSync } from 'node:fs'
+import { loadEngine, nightGain, TUNING } from '../renderer/engine.js'
+
+// The engine itself is tested in engine/tests; this checks the WebAssembly build and the way into it.
+const process = await loadEngine(readFileSync(new URL('../renderer/engine.wasm', import.meta.url)))
 
 let seed = 1
 const rand = () => ((seed = (seed * 48271) % 2147483647) / 2147483647)
@@ -35,12 +39,6 @@ function stats({ width, data }, x0, y0, x1, y1) {
 // Dark wall on the left, bright one on the right, hard edge at x = 160.
 const scene = x => (x < 160 ? 40 : 170)
 
-test('measures noise and is not fooled by an even slope', () => {
-  const noisy = measureNoise(paint(320, 240, scene, 8))
-  assert.ok(Math.abs(noisy[40] - 8) < 2, `dark ${noisy[40]}`)
-  assert.ok(measureNoise(paint(320, 240, x => 20 + x * 0.6)).every(s => s < 1.2))
-})
-
 test('merging a night burst removes grain, brightens and keeps the edge', () => {
   const burst = Array.from({ length: 8 }, () => paint(320, 240, scene, 8))
   const out = process(burst, { ...TUNING.night, gain: nightGain(burst[0]) })
@@ -68,19 +66,21 @@ test('something that moved leaves no ghost', () => {
   assert.equal(spots.filter(m => m < 70).length, 2, spots.join())
 })
 
-test('a clean photo passes the grain filter unchanged', () => {
-  const image = paint(320, 240, x => 40 + x / 2)
-  const before = Buffer.from(image.data)
-  removeGrain(image, 0.85)
-  assert.ok(before.equals(Buffer.from(image.data)))
+test('exposures bring back what the normal one blew out', () => {
+  // Stripes in glaring light on the right, seen at normal, a quarter and four times the exposure.
+  const light = x => (x < 160 ? 0.02 : 3) * ((x >> 3) % 2 ? 1 : 0.6)
+  const shot = factor => paint(320, 240, x => 255 * Math.min(1, light(x) * factor) ** (1 / 2.2), 1)
+  const frames = [shot(1), shot(1 / 4), shot(4)]
+  assert.ok(stats(frames[0], 176, 16, 304, 224).sd < 3)
+  assert.ok(stats(process(frames, TUNING.hdr, true), 176, 16, 304, 224).sd > 10)
 })
 
-test('texture that fills the whole picture is not smoothed away', () => {
-  for (const fn of [(x, y) => (((x >> 3) + (y >> 3)) % 2 ? 90 : 160), (x, y) => 100 + 6 * Math.sin(x * 1.3) * Math.sin(y * 1.1)]) {
-    const burst = () => [paint(320, 240, fn), paint(320, 240, fn), paint(320, 240, fn)]
-    const [on, off] = [0.85, 0].map(grain => process(burst(), { ...TUNING.night, grain }))
-    assert.ok(Buffer.from(on.data).equals(Buffer.from(off.data)))
-  }
+test('memory is given back after each photo', () => {
+  const burst = Array.from({ length: 4 }, () => paint(640, 480, scene, 5))
+  process(burst, TUNING.photo)
+  const before = process.memory()
+  for (let i = 0; i < 5; i++) process(burst, TUNING.photo)
+  assert.equal(process.memory(), before)
 })
 
 test('handles odd sizes, one frame and frames of different sizes', () => {

@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.4.0.0
+
+- Android: the image engine is now written in Rust and uses all processor cores.
+- Android: HDR combines a normal, a darker and a brighter picture instead of one.
+- Android: low-resolution cameras, front and back, take five pictures and combine them into one with more detail.
+- Android: zooming out uses a separate wide lens when the phone has one, front or back.
+- Android: photos and videos are upright however the phone is held. Before, they could be saved sideways.
+- Android: when a photo can't be finished, for example because memory is short, the full-resolution picture is kept instead
+  of the smaller instant one.
+- Desktop: new HDR, Pro, Time-lapse and Dual (two cameras) modes, and the same Rust image engine as Android.
+- Desktop build tools: fixed versions of `minimatch` and `semver` (7 moderate known vulnerabilities, none in the app itself).
+
 ## 1.3.0.0
 
 - Photo and video sounds: loaded ahead of time on Android and added to time-lapse, new on desktop, video sounds on iOS.

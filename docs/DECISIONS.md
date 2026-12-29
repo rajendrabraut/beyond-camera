@@ -9,3 +9,7 @@
 - **2026-12-28** `android.yml` calls `desktop.yml`, so one tag publishes one release and nothing ships if a desktop package fails.
 - **2026-12-28** On desktop, grain is also measured between two frames of the burst, because texture that fills a picture
   looks like noise in a single frame.
+- **2026-12-29** One image engine in Rust for Android (native library) and desktop (WebAssembly) replaces the Kotlin engine
+  and its JavaScript port, so a fix reaches both. It has no dependencies. iOS can use it later.
+- **2026-12-29** Desktop time-lapse writes its own small WebM file: the browser's recorder only records in real time, and a
+  library would have been the app's first dependency.

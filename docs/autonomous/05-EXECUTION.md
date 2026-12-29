@@ -1,6 +1,7 @@
 # Execution
 
-Needs JDK 17 and an Android SDK with platform 36 (`JAVA_HOME`, `ANDROID_HOME`).
+Needs JDK 17, an Android SDK with platform 36 and an NDK (`JAVA_HOME`, `ANDROID_HOME`), and Rust with the four Android targets
+named in `app/build.gradle.kts`. Unit tests need neither the NDK nor the targets.
 
 ```bash
 ./gradlew :app:testDebugUnitTest      # unit tests

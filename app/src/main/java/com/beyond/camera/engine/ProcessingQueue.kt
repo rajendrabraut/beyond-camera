@@ -60,6 +60,8 @@ object ProcessingQueue {
                 false
             } catch (_: OutOfMemoryError) {
                 false
+            } catch (_: LinkageError) {
+                false // the Rust engine doesn't load on this phone: the photo stays as the camera made it
             } finally {
                 extraFrames.forEach { it.delete() }
                 fullRes?.delete()

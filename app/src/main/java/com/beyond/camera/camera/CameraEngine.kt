@@ -748,7 +748,7 @@ class CameraEngine(private val context: Context) {
         return try {
             val settled = withTimeoutOrNull(1_500) {
                 cam.cameraControl.setExposureCompensationIndex(index).await(mainExecutor)
-                delay(100) // frames taken before the change may still be on their way
+                delay(250) // instant-shutter mode hands out frames up to three old, about 200 ms in dim light
                 true
             }
             settled == true

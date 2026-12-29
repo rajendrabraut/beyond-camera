@@ -160,7 +160,9 @@ object PhotoProcessor {
                 BurstEngine.process(listOf(source) + extraFrames.map { it.readBytes() }, edit.enhance)
             edit.enhance != null -> BurstEngine.enhanceSingle(source, edit.enhance)
             else -> decodeUpright(Frame(source, rotation), Int.MAX_VALUE)
-        } ?: return false
+        }
+        // Without enough memory to finish it, the full-resolution still is worth more than the small instant photo.
+            ?: return useStill && replaceWithStill(context, uri, source, rotation, location, original)
 
         val output = MediaStoreSaver.tempFile(context, "jpg")
         try {
