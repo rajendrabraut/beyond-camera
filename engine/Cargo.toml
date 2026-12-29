@@ -1,0 +1,27 @@
+[package]
+name = "beyond-engine"
+version = "1.0.0"
+edition = "2024"
+publish = false
+description = "Beyond Camera image engine: burst merging, HDR, detail recovery and finishing"
+
+# No dependencies on purpose: this code ships inside an offline camera app.
+
+[lib]
+name = "beyond_engine"
+crate-type = ["cdylib", "rlib"]
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+
+# Quick builds for tests and measurements.
+[profile.quick]
+inherits = "release"
+opt-level = 2
+lto = false
+codegen-units = 16
+incremental = true

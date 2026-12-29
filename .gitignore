@@ -24,3 +24,7 @@ Thumbs.db
 # Desktop app
 node_modules/
 /desktop/dist/
+/desktop/renderer/engine.wasm
+
+# Rust engine
+/engine/target/

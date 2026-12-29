@@ -1,4 +1,6 @@
 import java.util.Properties
+import org.gradle.kotlin.dsl.support.serviceOf
+import org.gradle.process.ExecOperations
 
 plugins {
     id("com.android.application")
@@ -17,7 +19,45 @@ val releaseKeystoreProps: Properties? = listOf(
 
 val publishedDiagnosticsKeystore = providers.environmentVariable("BC_DIAGNOSTICS_KEYSTORE")
 
+// The Rust image engine (../engine), built for each phone processor. Needs Rust with the Android targets and the NDK.
+val engineTargets = mapOf(
+    "arm64-v8a" to ("aarch64-linux-android" to "aarch64-linux-android26-clang"),
+    "armeabi-v7a" to ("armv7-linux-androideabi" to "armv7a-linux-androideabi26-clang"),
+    "x86" to ("i686-linux-android" to "i686-linux-android26-clang"),
+    "x86_64" to ("x86_64-linux-android" to "x86_64-linux-android26-clang")
+)
+val engineLibraries = layout.buildDirectory.dir("engine")
+val buildEngine by tasks.registering {
+    val source = rootProject.layout.projectDirectory.dir("engine")
+    inputs.files(source.dir("src"), source.file("Cargo.toml"), source.file("Cargo.lock"))
+    outputs.dir(engineLibraries)
+    val sdk = androidComponents.sdkComponents.sdkDirectory
+    val run = serviceOf<ExecOperations>()
+    doLast {
+        val ndk = sdk.get().dir("ndk").asFile.listFiles()?.maxByOrNull { it.name.substringBefore('.').toIntOrNull() ?: 0 }
+            ?: throw GradleException("The image engine needs the Android NDK. Install it with sdkmanager \"ndk;28.2.13676358\".")
+        val windows = System.getProperty("os.name").startsWith("Windows")
+        val bin = ndk.resolve("toolchains/llvm/prebuilt").listFiles()!!.first().resolve("bin")
+        for ((abi, target) in engineTargets) {
+            val (triple, clang) = target
+            val key = "CARGO_TARGET_" + triple.uppercase().replace('-', '_')
+            run.exec {
+                workingDir = source.asFile
+                environment("${key}_LINKER", bin.resolve(clang + if (windows) ".cmd" else "").path)
+                // 16 KB pages: required by Google Play for Android 15 and newer.
+                environment("${key}_RUSTFLAGS", "-C link-arg=-Wl,-z,max-page-size=16384" +
+                    if (abi == "armeabi-v7a") " -C target-feature=+neon" else "")
+                commandLine("cargo", "build", "--release", "--locked", "--lib", "--target", triple)
+            }
+            source.file("target/$triple/release/libbeyond_engine.so").asFile
+                .copyTo(engineLibraries.get().file("$abi/libbeyond_engine.so").asFile, overwrite = true)
+        }
+    }
+}
+tasks.matching { it.name.matches(Regex("merge\\w+JniLibFolders")) }.configureEach { dependsOn(buildEngine) }
+
 android {
+    sourceSets["main"].jniLibs.srcDir(engineLibraries)
     namespace = "com.beyond.camera"
     compileSdk = 36
 

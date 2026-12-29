@@ -15,6 +15,7 @@ import android.os.SystemClock
 import android.provider.MediaStore
 import android.util.Range
 import android.util.Size
+import android.view.Surface
 import androidx.camera.camera2.interop.Camera2CameraControl
 import androidx.camera.camera2.interop.Camera2CameraInfo
 import androidx.camera.camera2.interop.Camera2Interop
@@ -59,10 +60,12 @@ import androidx.lifecycle.LiveData
 import androidx.lifecycle.Observer
 import com.beyond.camera.MediaStoreSaver
 import com.beyond.camera.await
+import com.beyond.camera.engine.BurstEngine
 import com.beyond.camera.settings.AntiBanding
 import com.beyond.camera.settings.VideoResolution
 import com.google.common.util.concurrent.ListenableFuture
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withTimeoutOrNull
 import java.util.concurrent.Executor
@@ -71,6 +74,7 @@ import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
+import kotlin.math.roundToInt
 
 /** Owns the CameraX session: binds the right use cases for each mode and exposes capture controls. */
 @SuppressLint("UnsafeOptInUsageError")
@@ -84,14 +88,34 @@ class CameraEngine(private val context: Context) {
     private var extensions: ExtensionsManager? = null
     private var zoomLiveData: LiveData<ZoomState>? = null
     private val zoomObserver = Observer<ZoomState> { z ->
-        zoomRatio = z.zoomRatio
-        minZoom = z.minZoomRatio
-        maxZoom = z.maxZoomRatio
+        // Zoom is always told relative to the main lens, so 1x means the same on a separate wide lens.
+        zoomRatio = z.zoomRatio * lensZoom
+        minZoom = if (useWideLens) z.minZoomRatio * lensZoom else wideLensZoom ?: z.minZoomRatio
+        if (!useWideLens) maxZoom = z.maxZoomRatio
     }
+
+    /** Whether the wide lens is wanted. Changing it needs a new [bind]. */
+    var useWideLens by mutableStateOf(false)
+        private set
+
+    /** Zoom of a wide lens that is a camera of its own, or null when there is none. */
+    private var wideLensZoom: Float? = null
+    private var lensZoom = 1f
+    private var zoomAfterBind: Float? = null
+
+    /** Set while a photo or video is being taken: the lens can't change then. */
+    var lensLocked = false
+
+    /** Photos from this camera have few pixels, so several frames are combined to show more detail. */
+    var lowResolution by mutableStateOf(false)
+        private set
 
     private var camera: Camera? = null
     private var imageCapture: ImageCapture? = null
     private var photoFrames: PhotoFrames? = null
+    private var uprightAnalysis: ImageAnalysis? = null
+    private var rotation = Surface.ROTATION_0
+    private var dual = false
     private var videoCapture: VideoCapture<Recorder>? = null
 
     var zoomRatio by mutableFloatStateOf(1f)
@@ -212,6 +236,15 @@ class CameraEngine(private val context: Context) {
         if (next != current) mainHandler.post { scene = next }
     }
 
+    /** Tells the camera how the phone is held. Videos take it over when they start. */
+    fun turned(degrees: Int) {
+        val next = PhoneTurn.rotation(degrees, rotation)
+        if (next == rotation) return
+        rotation = next
+        imageCapture?.targetRotation = next
+        uprightAnalysis?.targetRotation = next
+    }
+
     suspend fun bind(
         owner: LifecycleOwner,
         previewView: PreviewView,
@@ -222,6 +255,7 @@ class CameraEngine(private val context: Context) {
         videoReady = false
         photoReady = false
         photoFrames = null
+        dual = false
         error = null
         try {
             val p = provider ?: ProcessCameraProvider.getInstance(context).await(mainExecutor).also { provider = it }
@@ -234,11 +268,13 @@ class CameraEngine(private val context: Context) {
             val hasBack = runCatching { p.hasCamera(CameraSelector.DEFAULT_BACK_CAMERA) }.getOrDefault(false)
             val hasFront = runCatching { p.hasCamera(CameraSelector.DEFAULT_FRONT_CAMERA) }.getOrDefault(false)
             canSwitch = hasBack && hasFront
-            val base = if ((cfg.front && hasFront) || !hasBack) {
-                CameraSelector.DEFAULT_FRONT_CAMERA
-            } else {
-                CameraSelector.DEFAULT_BACK_CAMERA
-            }
+            val front = (cfg.front && hasFront) || !hasBack
+            val main = if (front) CameraSelector.DEFAULT_FRONT_CAMERA else CameraSelector.DEFAULT_BACK_CAMERA
+            val wide = widerLens(p, main)
+            wideLensZoom = wide?.first
+            if (wide == null) useWideLens = false
+            lensZoom = if (useWideLens && wide != null) wide.first else 1f
+            val base = if (useWideLens && wide != null) wide.second else main
 
             var selector = base
             var extensionOn = false
@@ -279,6 +315,7 @@ class CameraEngine(private val context: Context) {
             liveShadows = 0f
             scene = Scene.NORMAL
 
+            uprightAnalysis = null
             val cases = ArrayList<UseCase>()
             cases.add(preview)
             var optionalAnalysis: ImageAnalysis? = null
@@ -296,6 +333,7 @@ class CameraEngine(private val context: Context) {
                         ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY
                     }
                     val capture = ImageCapture.Builder()
+                        .setTargetRotation(rotation)
                         .setCaptureMode(captureMode)
                         .setJpegQuality(cfg.jpegQuality)
                         .setResolutionSelector(
@@ -318,8 +356,7 @@ class CameraEngine(private val context: Context) {
                         ) == CameraMetadata.SENSOR_INFO_TIMESTAMP_SOURCE_REALTIME
                         val frames = PhotoFrames(elapsedClock)
                         photoFrames = frames
-                        val scan = cfg.mode == CameraMode.PHOTO && cfg.scanInPhoto &&
-                            base == CameraSelector.DEFAULT_BACK_CAMERA
+                        val scan = cfg.mode == CameraMode.PHOTO && cfg.scanInPhoto && !front
                         optionalAnalysis = buildAnalysis(aspect, Size(1920, 1440), ImageAnalysis.Analyzer { image ->
                             try {
                                 frames.update(image)?.let { noteTones(it) }
@@ -330,12 +367,13 @@ class CameraEngine(private val context: Context) {
                             }
                         }, ImageAnalysis.OUTPUT_IMAGE_FORMAT_NV21)
                         cases.add(optionalAnalysis)
+                        uprightAnalysis = optionalAnalysis
                     }
                 }
 
                 CameraMode.SCAN -> cases.add(buildAnalysis(aspect, Size(1280, 720), analyzer))
 
-                CameraMode.TIMELAPSE -> cases.add(buildAnalysis(aspect, Size(1920, 1080), analyzer))
+                CameraMode.TIMELAPSE -> cases.add(buildAnalysis(aspect, Size(1920, 1080), analyzer).also { uprightAnalysis = it })
 
                 // DUAL never reaches here (bindDual handles it); listed so the `when` stays exhaustive.
                 CameraMode.VIDEO, CameraMode.CLIP, CameraMode.DUAL -> {
@@ -393,6 +431,10 @@ class CameraEngine(private val context: Context) {
                     .getCameraCharacteristic(CameraCharacteristics.LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION)
                     ?.contains(CameraMetadata.LENS_OPTICAL_STABILIZATION_MODE_ON) == true
             }.getOrDefault(false)
+            lowResolution = imageCapture?.resolutionInfo?.resolution
+                ?.let { it.width * it.height <= BurstEngine.LOW_RESOLUTION } == true
+            zoomAfterBind?.let { setZoom(it) }
+            zoomAfterBind = null
             videoReady = videoCapture != null
             photoReady = imageCapture != null
             bound = true
@@ -401,6 +443,22 @@ class CameraEngine(private val context: Context) {
             error = e.message ?: "Camera could not start"
         }
     }
+
+    /** Zoom and selector of a wide lens facing the same way as [main] that zooming out can't reach. */
+    private fun widerLens(p: ProcessCameraProvider, main: CameraSelector): Pair<Float, CameraSelector>? = runCatching {
+        val mainInfo = p.getCameraInfo(main)
+        val others = p.availableCameraInfos.filter { it.lensFacing == mainInfo.lensFacing }
+        val lenses = others.map { info ->
+            val sensor = Camera2CameraInfo.from(info)
+            val size = sensor.getCameraCharacteristic(CameraCharacteristics.SENSOR_INFO_PIXEL_ARRAY_SIZE)
+            val filter = sensor.getCameraCharacteristic(CameraCharacteristics.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT)
+            val grey = filter == CameraMetadata.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT_MONO ||
+                filter == CameraMetadata.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT_NIR
+            Lenses.Lens(info.intrinsicZoomRatio, size?.let { it.width * it.height } ?: 0, !grey)
+        }
+        Lenses.widest(lenses, mainInfo.zoomState.value?.minZoomRatio ?: 1f)
+            ?.let { lenses[it].zoom to others[it].cameraSelector }
+    }.getOrNull()
 
     /** A back + front camera pair this phone can run at the same time, or null (needs Android 11+). */
     private fun frontBackPair(p: ProcessCameraProvider): Pair<CameraSelector, CameraSelector>? {
@@ -432,6 +490,13 @@ class CameraEngine(private val context: Context) {
         }
         p.unbindAll()
         zoomLiveData?.removeObserver(zoomObserver)
+        dual = true
+        uprightAnalysis = null
+        useWideLens = false
+        wideLensZoom = null
+        lensZoom = 1f
+        zoomAfterBind = null
+        lowResolution = false
         imageCapture = null
         videoCapture = null
         photoFrames = null
@@ -487,6 +552,7 @@ class CameraEngine(private val context: Context) {
         val analysis = ImageAnalysis.Builder()
             .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
             .setOutputImageFormat(format)
+            .setTargetRotation(rotation)
             .setResolutionSelector(
                 ResolutionSelector.Builder()
                     .setAspectRatioStrategy(aspect)
@@ -647,7 +713,50 @@ class CameraEngine(private val context: Context) {
 
     fun setZoom(ratio: Float) {
         val cam = camera ?: return
-        runCatching { cam.cameraControl.setZoomRatio(ratio.coerceIn(minZoom, maxZoom)) }
+        val target = ratio.coerceIn(minZoom, maxZoom)
+        val wide = wideLensZoom != null && target < 0.99f
+        if (wide != useWideLens && !lensLocked) {
+            zoomAfterBind = target
+            useWideLens = wide
+            return
+        }
+        val range = cam.cameraInfo.zoomState.value ?: return
+        runCatching {
+            cam.cameraControl.setZoomRatio((target / lensZoom).coerceIn(range.minZoomRatio, range.maxZoomRatio))
+        }
+    }
+
+    /** Back to the main lens, for a new mode or the other camera. */
+    fun useMainLens() {
+        zoomAfterBind = null
+        useWideLens = false
+    }
+
+    /** True when the camera can take darker and brighter frames for HDR. */
+    val canBracket: Boolean
+        get() = !usingExtension && proCaps?.let { it.evRange.first * it.evStep <= -1f && it.evRange.last * it.evStep >= 1f } == true
+
+    /**
+     * Makes the next photos [stops] brighter (or darker, below 0) and waits until the camera has settled on it.
+     * Returns false when it didn't.
+     */
+    suspend fun shiftExposure(stops: Float): Boolean {
+        val cam = camera ?: return false
+        val caps = proCaps ?: return false
+        if (caps.evStep <= 0f) return false
+        val index = (stops / caps.evStep).roundToInt().coerceIn(caps.evRange)
+        return try {
+            val settled = withTimeoutOrNull(1_500) {
+                cam.cameraControl.setExposureCompensationIndex(index).await(mainExecutor)
+                delay(100) // frames taken before the change may still be on their way
+                true
+            }
+            settled == true
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            false
+        }
     }
 
     fun focusAt(previewView: PreviewView, x: Float, y: Float) {
@@ -693,6 +802,7 @@ class CameraEngine(private val context: Context) {
     @SuppressLint("MissingPermission")
     fun startRecording(withAudio: Boolean, location: Location?, onEvent: (VideoRecordEvent) -> Unit): Recording? {
         val video = videoCapture ?: return null
+        if (!dual) video.targetRotation = rotation // Dual places its small picture for an upright phone
         val builder = MediaStoreOutputOptions.Builder(
             context.contentResolver,
             MediaStore.Video.Media.EXTERNAL_CONTENT_URI
