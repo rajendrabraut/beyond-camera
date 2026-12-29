@@ -2,8 +2,8 @@
 
 | Cause | Where | Fix |
 |---|---|---|
-| Brightness grain was never removed, then shadows were lifted, so Night made grain about 29% stronger | `BurstEngine.finish` | `GrainFilter`, run before the tone curve |
-| Noise was read from the centre only and underestimated, so most extra frames were rejected | `BurstEngine.process` | `NoiseModel`: noise per brightness level |
+| Brightness grain was never removed, then shadows were lifted, so Night made grain about 29% stronger | `BurstEngine.finish` | Grain removal (`engine/src/finish.rs`), run before the tone curve |
+| Noise was read from the centre only and underestimated, so most extra frames were rejected | `BurstEngine.process` | `engine/src/noise.rs`: noise per brightness level |
 | In dark areas tile matching followed random noise and smeared texture | `BurstEngine.alignTiles` | Tiles follow the shared hand motion unless their own is clearly better |
 | Sharpening threshold was set before brightening, so grain was sharpened | `BurstEngine.sharpen` | Threshold measured after the tone curve |
 | The full-resolution still was requested only after the instant photo was encoded and saved | `CameraScreen.capturePhoto` | Requested at the tap |

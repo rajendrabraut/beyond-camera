@@ -167,3 +167,5 @@ object BurstEngine {
     }
 }
 
+/** Brightness of an ARGB pixel, 0..255. */
+internal fun luma(p: Int): Int = (((p shr 16) and 255) * 77 + ((p shr 8) and 255) * 150 + (p and 255) * 29) shr 8
