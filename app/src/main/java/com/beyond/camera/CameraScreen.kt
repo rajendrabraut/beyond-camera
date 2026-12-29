@@ -7,6 +7,7 @@ import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.view.KeyEvent
+import android.view.OrientationEventListener
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.camera.core.ImageAnalysis
@@ -81,6 +82,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.beyond.camera.camera.BindConfig
 import com.beyond.camera.camera.CameraEngine
@@ -106,6 +108,7 @@ import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -144,6 +147,12 @@ private const val MAX_PENDING_STILLS = 6
 // Full-resolution frames merged for a Photo in dim light.
 private const val LOW_LIGHT_FRAMES = 4
 
+// Frames combined for more detail when the camera has few pixels.
+private const val LOW_RESOLUTION_FRAMES = 5
+
+// Exposure steps for HDR after the normal frame, in stops: one for bright areas, one for dark ones.
+private val HDR_STEPS = listOf(-2f, 2f)
+
 private class Still(val file: File, val rotation: Int)
 
 /** Takes [count] full-resolution stills back to back into cache files. Keeps what it got if one fails. */
@@ -165,6 +174,15 @@ private suspend fun takeStills(context: Context, engine: CameraEngine, count: In
         throw e
     } catch (_: Exception) {
         // The first photo is saved separately; fewer extra frames still merge fine.
+    }
+}
+
+/** Adds a darker and a brighter frame for HDR, and always returns the camera to its normal exposure. */
+private suspend fun takeHdrStills(context: Context, engine: CameraEngine, into: MutableList<Still>) {
+    try {
+        for (stops in HDR_STEPS) if (engine.shiftExposure(stops)) takeStills(context, engine, 1, into)
+    } finally {
+        withContext(NonCancellable) { engine.shiftExposure(0f) }
     }
 }
 
@@ -227,7 +245,7 @@ fun CameraScreen(
     var operationBusy by remember { mutableStateOf(false) }
     var inFlight by remember { mutableIntStateOf(0) }
     var capturing by remember { mutableStateOf(false) }
-    var nightCapturing by remember { mutableStateOf(false) }
+    var mergeCapturing by remember { mutableStateOf(false) }
     var captureOrder by remember { mutableLongStateOf(0L) }
     var lastPhotoOrder by remember { mutableLongStateOf(0L) }
     var countdown by remember { mutableStateOf<Int?>(null) }
@@ -236,6 +254,7 @@ fun CameraScreen(
     var burstCount by remember { mutableIntStateOf(0) }
     var isRecording by remember { mutableStateOf(false) }
     val canSwitchSession = !isRecording && !operationBusy && inFlight == 0
+    engine.lensLocked = !canSwitchSession
     var recordedMs by remember { mutableLongStateOf(0L) }
     var tlFrames by remember { mutableIntStateOf(0) }
     var last by remember { mutableStateOf<MediaItem?>(null) }
@@ -315,7 +334,7 @@ fun CameraScreen(
     val wide = ratio == AspectRatioOption.R9_16 || ratio == AspectRatioOption.FULL
 
     LaunchedEffect(
-        mode, front, wide, settings.videoResolution, settings.pictureQuality, settings.scanQrInPhoto
+        mode, front, wide, settings.videoResolution, settings.pictureQuality, settings.scanQrInPhoto, engine.useWideLens
     ) {
         torch = false
         engine.bind(
@@ -333,7 +352,7 @@ fun CameraScreen(
         )
         engine.setFlashMode(flash.mode)
         engine.applyControls(if (mode == CameraMode.PRO) pro else null, settings.antiBanding)
-        live.zoomTarget = 1f
+        live.zoomTarget = engine.zoomRatio
     }
     LaunchedEffect(pro, settings.antiBanding) {
         if (engine.bound) engine.applyControls(if (mode == CameraMode.PRO) pro else null, settings.antiBanding)
@@ -357,6 +376,20 @@ fun CameraScreen(
         }
     }
 
+    DisposableEffect(owner) {
+        val turn = object : OrientationEventListener(context) {
+            override fun onOrientationChanged(degrees: Int) = engine.turned(degrees)
+        }
+        val watcher = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_START) turn.enable() else if (event == Lifecycle.Event.ON_STOP) turn.disable()
+        }
+        owner.lifecycle.addObserver(watcher)
+        onDispose {
+            owner.lifecycle.removeObserver(watcher)
+            turn.disable()
+        }
+    }
+
     // ---- Actions -------------------------------------------------------------------------------
     fun playSound(name: Int) {
         if (settings.shutterSound) runCatching { sound.play(name) }
@@ -371,7 +404,9 @@ fun CameraScreen(
             (mode == CameraMode.PHOTO || mode == CameraMode.PRO || mode == CameraMode.PORTRAIT)
         val snapshot = if (instant) engine.photoSnapshot() else null
         val still = snapshot == null
-        if (still && capturing) return false
+        // HDR takes a normal, a darker and a brighter frame. The next photo has to wait for the normal exposure.
+        val bracket = settings.hdr && mode == CameraMode.PHOTO && flash == FlashSetting.OFF && !originalOnly && engine.canBracket
+        if (capturing && (still || bracket || mergeCapturing)) return false
         playSound(MediaActionSound.SHUTTER_CLICK)
         flashTick = System.nanoTime()
 
@@ -387,6 +422,11 @@ fun CameraScreen(
         val smartPhoto = mode == CameraMode.PHOTO && settings.smartProcessing && !settings.hdr && !originalOnly
         val autoNight = smartPhoto && flash == FlashSetting.OFF && engine.scene == Scene.LOW_LIGHT
         val autoHdr = smartPhoto && engine.scene == Scene.HIGH_CONTRAST
+        val photoFrames = when {
+            autoNight -> LOW_LIGHT_FRAMES
+            smartPhoto && !autoHdr && flash == FlashSetting.OFF && engine.lowResolution -> LOW_RESOLUTION_FRAMES
+            else -> 1
+        }
         val edit = if (originalOnly || engine.usingExtension || mode == CameraMode.PRO) {
             null
         } else {
@@ -410,9 +450,10 @@ fun CameraScreen(
         }
 
         val mergeNight = night && !originalOnly
-        if (still) {
+        val merging = mergeNight || bracket
+        if (still || merging) {
             capturing = true
-            nightCapturing = mergeNight
+            mergeCapturing = merging
         }
         inFlight++
         ProcessingQueue.captureStarted()
@@ -427,7 +468,8 @@ fun CameraScreen(
                 if (pendingStills.incrementAndGet() <= MAX_PENDING_STILLS) {
                     stillsJob = scope.launch(start = CoroutineStart.UNDISPATCHED) {
                         try {
-                            takeStills(app, engine, if (autoNight) LOW_LIGHT_FRAMES else 1, stills)
+                            takeStills(app, engine, photoFrames, stills)
+                            if (bracket && stills.isNotEmpty()) takeHdrStills(app, engine, stills)
                         } finally {
                             pendingStills.decrementAndGet()
                         }
@@ -448,17 +490,17 @@ fun CameraScreen(
                     try {
                         engine.capture()
                     } finally {
-                        if (!mergeNight) capturing = false
+                        if (!merging) capturing = false
                     }
                 }
             }
             val frameFinished = SystemClock.elapsedRealtime()
             // Without an instant frame, the first still is the photo; the rest of the merge follows at once,
             // while that first one is being saved.
-            val moreFrames = if (mergeNight) nightFrames - 1 else if (still && autoNight) LOW_LIGHT_FRAMES - 1 else 0
-            if (moreFrames > 0) {
+            val moreFrames = if (mergeNight) nightFrames - 1 else if (still) photoFrames - 1 else 0
+            if (moreFrames > 0 || (still && bracket)) {
                 stillsJob = scope.launch(start = CoroutineStart.UNDISPATCHED) {
-                    takeStills(app, engine, moreFrames, stills)
+                    if (bracket) takeHdrStills(app, engine, stills) else takeStills(app, engine, moreFrames, stills)
                 }
             }
             val (uri, location) = withContext(photoStorage) {
@@ -506,10 +548,10 @@ fun CameraScreen(
                 stills.forEach { it.file.delete() }
             }
             ProcessingQueue.captureFinished()
-            if (mergeNight) {
-                engine.endNight()
+            if (mergeNight) engine.endNight()
+            if (merging) {
                 capturing = false
-                nightCapturing = false
+                mergeCapturing = false
             }
             inFlight--
         }
@@ -635,6 +677,7 @@ fun CameraScreen(
         if (isRecording || operationBusy || inFlight != 0 || target == mode) return
         countJob?.cancel()
         countdown = null
+        engine.useMainLens()
         mode = target
         Session.mode = target
         showPanel = false
@@ -951,7 +994,7 @@ fun CameraScreen(
                         } else {
                             null
                         },
-                        spinning = nightCapturing,
+                        spinning = mergeCapturing,
                         burstCount = burstCount,
                         enabled = if (photoMode) engine.photoReady else engine.bound && !operationBusy,
                         busy = photoMode && capturing && !live.burstHeld,
@@ -964,6 +1007,7 @@ fun CameraScreen(
                 if (engine.canSwitch) {
                     CircleIcon(Icons.Filled.Cameraswitch, "Switch camera", enabled = canSwitchSession) {
                         if (inFlight != 0) return@CircleIcon
+                        engine.useMainLens()
                         front = !front
                         Session.front = front
                     }

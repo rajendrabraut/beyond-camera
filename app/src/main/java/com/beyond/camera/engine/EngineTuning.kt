@@ -14,8 +14,8 @@ object EngineTuning {
     /** Night: 4 to 6 merged frames, strongest cleanup, highlights compressed rather than clipped. */
     val night = Params(Kind.DENOISE, shadows = 0.4f, highlights = 0.45f, chroma = 0.85f, sharpen = 0.3f, saturation = 1.08f, gain = 1.3f, grain = 0.85f)
 
-    /** HDR: stronger local tone mapping on a single frame. */
-    val hdr = Params(Kind.DENOISE, shadows = 0.48f, highlights = 0.62f, chroma = 0.5f, sharpen = 0.3f, saturation = 1.08f)
+    /** HDR: merges a normal, a darker and a brighter frame; stronger local tone mapping, also when there is only one. */
+    val hdr = Params(Kind.HDR, shadows = 0.48f, highlights = 0.62f, chroma = 0.5f, sharpen = 0.3f, saturation = 1.08f)
 
     /** Portrait: finished before the background blur; colour-noise cleanup kept moderate for skin texture. */
     val portrait = Params(Kind.DENOISE, shadows = 0.25f, highlights = 0.3f, chroma = 0.5f, sharpen = 0.25f, saturation = 1.04f)
