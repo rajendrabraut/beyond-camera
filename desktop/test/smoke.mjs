@@ -98,7 +98,6 @@ try {
       return { width: v.videoWidth, height: v.videoHeight, seconds: v.currentTime, ended: v.ended }
     })()`)
   }
-  await send('Page.setBypassCSP', { enabled: true }) // the app itself never plays files
   const videos = () => readdirSync(saved).filter(f => f.startsWith('BYND_VID')).sort()
 
   await js("document.getElementById('interval').click()") // 1 s to 2 s
@@ -110,9 +109,7 @@ try {
   await until('five pictures', () => js("parseInt(document.getElementById('clock').textContent) >= 5"))
   await press()
   await until('the time-lapse to be saved', async () => /^Saved BYND_VID/.test(await note()))
-  const lapse = await watch(videos().at(-1))
-  console.log('time-lapse:', JSON.stringify(lapse))
-  assert.ok(lapse.width >= 640 && lapse.ended && lapse.seconds > 0.1 && lapse.seconds < 1)
+  const lapseFile = videos().at(-1)
 
   assert.equal(await js("document.querySelector('[data-mode=dual]').hidden"), false)
   await js("document.getElementById('note').textContent = ''")
@@ -123,9 +120,8 @@ try {
   await sleep(1500)
   await press()
   await until('the dual video to be saved', async () => /^Saved BYND_VID/.test(await note()))
-  const dual = await watch(videos().at(-1))
-  console.log('dual:', JSON.stringify(dual))
-  assert.ok(dual.width >= 640 && dual.seconds > 0.5)
+  const dualFile = videos().at(-1)
+  assert.notEqual(dualFile, lapseFile)
   await js("document.getElementById('note').textContent = ''")
 
   await mode('video')
@@ -146,6 +142,18 @@ try {
   const shot = await send('Page.captureScreenshot', { format: 'png' })
   writeFileSync(join(work, 'window.png'), Buffer.from(shot.result.data, 'base64'))
   assert.deepEqual(errors, [])
+
+  // Last, because the app's own rules forbid playing files: they are off from the reload on.
+  await send('Page.setBypassCSP', { enabled: true })
+  await js('window.old = true')
+  await send('Page.reload')
+  await until('the page again', async () => (await js('window.old !== true')) && ready())
+  const lapse = await watch(lapseFile)
+  console.log('time-lapse:', JSON.stringify(lapse))
+  assert.ok(lapse.width >= 640 && lapse.ended && lapse.seconds > 0.1 && lapse.seconds < 1)
+  const dual = await watch(dualFile)
+  console.log('dual:', JSON.stringify(dual))
+  assert.ok(dual.width >= 640 && dual.seconds > 0.5)
   console.log('PASS', work)
 } catch (error) {
   console.error('FAIL', error.message)
