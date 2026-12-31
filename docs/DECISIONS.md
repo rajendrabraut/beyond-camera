@@ -17,9 +17,18 @@
   contrast, noise taken off), compared at 3/4 of the first photo's size: at its full size the preview stream's own edge
   enhancement made steady stills measure softer. Simulated: steady stills 0.91 to 1.08, a 5-pixel smear 0.83. Keeping
   the smaller first photo is better than a blurred large one.
-- **2026-12-31** A camera still is no longer held to the instant photo's detail, only checked for smear: how crisp a
-  preview frame looks is the phone's own edge enhancement, and with a moderate amount (0.5) a steady still kept only 0.5
-  to 0.8 of it, so the 1600 x 1200 preview frame stayed. A smear is detail lost along the movement and kept across it,
-  so the still must keep about as much in each direction as at right angles to it (70%). Simulated: steady stills 0.78 to
-  1.0 whatever the preview's processing, a 24-pixel smear 0.04 to 0.46, a 9-pixel one 0.11 to 0.68. A smaller or
-  diagonal smear can pass; a finished photo still keeps 85% of the frame it was made from.
+- **2026-12-31** A camera still is no longer held to 85% of the instant photo's detail: how crisp a preview frame looks
+  is the phone's own edge enhancement, and with a moderate amount (0.5) a steady still kept only 0.5 to 0.8 of it, so
+  the 1600 x 1200 preview frame stayed. Against a preview frame the still must instead pass three checks. Steady: a
+  smear is detail lost along the movement and kept across it, so the still must keep about as much in each direction
+  as at right angles to it (70%), over the whole frame and each ninth of it (a turned phone smears each part its own
+  way), counting only cells with detail both ways (smeared blinds or print keep their look and hid the smear). Where
+  too little shows detail both ways (stripes alone) it can't judge, and the still must keep 85% as before. A floor of
+  45% of the detail: steady stills kept 48% to 146%, the least against a strongly sharpened preview with heavy grain.
+  Crisp edges: an even blur (out of focus, the phone moving in a circle or trembling) keeps the balance and, against a
+  soft preview, up to 57% of the detail, so the still's own edges are measured where the preview's are crisp (energy
+  two pixels apart over one apart, at most 3.1). Simulated at 1600 x 1200 (discs, print, blinds; untouched, noise
+  reduced and sharpened previews; grain of 4 and 12): steady stills balance 0.85 to 0.99 and edges 1.8 to 2.5 (3.0 with
+  a soft lens); a 24-pixel smear balances 0.01 to 0.43; a 6-pixel circle, tremor or defocus has edges 3.3 to 5.4; a
+  2-degree turn balances 0.04 to 0.35. A blur of 3 pixels can pass; a finished photo still keeps 85% of the frame it was
+  made from.

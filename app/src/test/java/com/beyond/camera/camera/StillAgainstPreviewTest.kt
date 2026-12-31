@@ -1,6 +1,7 @@
 package com.beyond.camera.camera
 
 import java.util.Random
+import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.hypot
 import kotlin.math.max
@@ -65,6 +66,65 @@ class StillAgainstPreviewTest {
     }
 
     @Test
+    fun aSteadyStillReplacesThePreviewFrameOfOtherScenes() {
+        for (scene in listOf(Scene.TEXT, Scene.BLINDS)) {
+            val still = still(scene = scene)
+            for ((name, preview) in previews(scene)) {
+                assertTrue("$scene, $name: ${judged(still, preview)}", still.replaces(preview, preview = true))
+            }
+        }
+        // Grain of 12 levels in the still and 6 in the preview frame: the least detail kept by a steady still.
+        val grainy = still(grain = 12.0)
+        for ((name, preview) in previews(grain = 6.0)) {
+            assertTrue("grainy, $name: ${judged(grainy, preview)}", grainy.replaces(preview, preview = true))
+        }
+    }
+
+    @Test
+    fun aStillBlurredAboutEquallyInEveryDirectionStaysRejected() {
+        // The phone moving in a circle or trembling both ways, turning about the lens, or the still out of focus:
+        // detail is lost along every direction, so its balance alone doesn't show it.
+        val blurs = listOf<Pair<String, (ByteArray) -> ByteArray>>(
+            "circle of 6 pixels" to { averaged(it, path(40) { t -> 6 * cos(t) to 6 * sin(t) }) },
+            "tremor of 6 pixels both ways" to { averaged(it, path(40) { t -> 6 * sin(t) to 6 * sin(2 * t + 0.7) }) },
+            "turned by 2 degrees" to { rolled(it, 2.0) },
+            "out of focus by 6 pixels" to { averaged(it, disc(6)) }
+        )
+        for ((blur, apply) in blurs) {
+            val still = still(blur = apply)
+            for ((name, preview) in previews()) {
+                assertFalse("$blur, $name: ${judged(still, preview)}", still.replaces(preview, preview = true))
+            }
+        }
+    }
+
+    @Test
+    fun aSmearOverBlindsStaysRejected() {
+        // Stripes over most of the frame keep their look when smeared along their period; the rest shows the smear.
+        for (degrees in listOf(0.0, 90.0)) {
+            val still = still(smear = 2 * LARGE_SMEAR, degrees = degrees, scene = Scene.BLINDS)
+            for ((name, preview) in previews(Scene.BLINDS)) {
+                assertFalse("$degrees degrees, $name: ${judged(still, preview)}", still.replaces(preview, preview = true))
+            }
+        }
+    }
+
+    @Test
+    fun withDetailInOneDirectionOnlyTheDetailKeptDecides() {
+        // Upright stripes alone: nothing runs down the picture to compare the detail across with.
+        val smeared = still(smear = 2 * LARGE_SMEAR, degrees = 0.0, scene = Scene.STRIPES)
+        val steady = still(scene = Scene.STRIPES)
+        val previews = previews(Scene.STRIPES)
+        for ((name, preview) in previews) {
+            assertFalse("smeared, $name: ${judged(smeared, preview)}", smeared.replaces(preview, preview = true))
+        }
+        for ((name, preview) in previews) assertTrue("$name: ${judged(smeared, preview)}", smeared.steadiness(preview).isNaN())
+        for ((name, preview) in previews) {
+            assertTrue("steady, $name: ${judged(steady, preview)}", steady.replaces(preview, preview = true))
+        }
+    }
+
+    @Test
     fun steadinessIsOneForTheSamePictureAndForAFlatOne() {
         val picture = still(0, 0.0)
         assertEquals(1f, picture.steadiness(picture), 1e-6f)
@@ -72,16 +132,29 @@ class StillAgainstPreviewTest {
         assertEquals(1f, wall.steadiness(picture), 0f)
     }
 
-    /** The still at the size it's compared at, smeared by [smear] pixels (at full size) at [degrees]. */
-    private fun still(smear: Int, degrees: Double, personMoved: Int = 0): Sharpness {
-        val pixels = sharpen(render(smear, degrees, personMoved, 4.0), STILL_WIDTH, STILL_HEIGHT, 0.3f)
+    private fun judged(still: Sharpness, preview: Sharpness): String =
+        "steadiness ${still.steadiness(preview)}, detail kept ${still.detailKept(preview)}"
+
+    /**
+     * The still at the size it's compared at, smeared by [smear] pixels (at full size) at [degrees], or blurred by
+     * [blur], with grain of [grain] levels.
+     */
+    private fun still(
+        smear: Int = 0,
+        degrees: Double = 0.0,
+        personMoved: Int = 0,
+        scene: Scene = Scene.DISCS,
+        blur: ((ByteArray) -> ByteArray)? = null,
+        grain: Double = 4.0
+    ): Sharpness {
+        val pixels = sharpen(render(smear, degrees, personMoved, grain, scene, blur), STILL_WIDTH, STILL_HEIGHT, 0.3f)
         return Sharpness.measure(LumaImage(pixels, STILL_WIDTH, STILL_HEIGHT).fitted(W, H))
     }
 
-    /** The preview frame the way phones process it, at the size it's compared at. */
-    private fun previews(): List<Pair<String, Sharpness>> {
-        val small = LumaImage(render(0, 0.0, 0, 0.0), STILL_WIDTH, STILL_HEIGHT).fitted(PREVIEW_WIDTH, PREVIEW_HEIGHT)
-        val grainy = addNoise(small.pixels, 2.0, 3)
+    /** The preview frame the way phones process it, with grain of [grain] levels, at the size it's compared at. */
+    private fun previews(scene: Scene = Scene.DISCS, grain: Double = 2.0): List<Pair<String, Sharpness>> {
+        val small = LumaImage(render(0, 0.0, 0, 0.0, scene), STILL_WIDTH, STILL_HEIGHT).fitted(PREVIEW_WIDTH, PREVIEW_HEIGHT)
+        val grainy = addNoise(small.pixels, grain, 3)
         return listOf(
             "untouched" to grainy,
             "noise reduced" to denoise(grainy, PREVIEW_WIDTH, PREVIEW_HEIGHT),
@@ -91,11 +164,55 @@ class StillAgainstPreviewTest {
         ).map { (name, pixels) -> name to Sharpness.measure(LumaImage(pixels, PREVIEW_WIDTH, PREVIEW_HEIGHT).fitted(W, H)) }
     }
 
+    private enum class Scene {
+        /** Discs of every size, fine lines and a person. */
+        DISCS,
+        /** Lines of small dark blocks on white, like print. */
+        TEXT,
+        /** Discs alone, with upright blinds over the left 60% of the frame. */
+        BLINDS,
+        /** Upright stripes only: detail across, none down. */
+        STRIPES
+    }
+
     /**
      * A scene with edges at every angle (discs of every size), fine lines, and a smoothly shaded person with striped
-     * clothes, moved by [personMoved] pixels; smeared by [smear] pixels at [degrees]; with grain of [grain] levels.
+     * clothes, moved by [personMoved] pixels, or another [scene]; smeared by [smear] pixels at [degrees] and blurred
+     * by [blur]; with grain of [grain] levels.
      */
-    private fun render(smear: Int, degrees: Double, personMoved: Int, grain: Double): ByteArray {
+    private fun render(
+        smear: Int,
+        degrees: Double,
+        personMoved: Int,
+        grain: Double,
+        scene: Scene = Scene.DISCS,
+        blur: ((ByteArray) -> ByteArray)? = null
+    ): ByteArray {
+        val w = STILL_WIDTH
+        val h = STILL_HEIGHT
+        val image = when (scene) {
+            Scene.DISCS -> discs(personMoved)
+            Scene.BLINDS -> discs(personMoved, linesAndPerson = false).also { stripes(it, w * 6 / 10) }
+            Scene.STRIPES -> IntArray(w * h).also { stripes(it, w) }
+            Scene.TEXT -> IntArray(w * h) { i ->
+                val x = i % w
+                val y = i / w
+                val line = y / 30
+                val ink = y % 30 in 8..20 && (x / 9 + line * 7) % 5 != 0 && x % 9 in 1..6 && (x * 7 + y * 3 + line) % 11 > 2
+                if (ink) 40 else 220
+            }
+        }
+        val sharp = ByteArray(w * h) { image[it].coerceIn(0, 255).toByte() }
+        val moved = smeared(sharp, w, h, smear, degrees)
+        return addNoise(blur?.invoke(moved) ?: moved, grain, 5)
+    }
+
+    /** Upright stripes 7 pixels wide over the left [width] pixels. */
+    private fun stripes(image: IntArray, width: Int) {
+        for (y in 0 until STILL_HEIGHT) for (x in 0 until width) image[y * STILL_WIDTH + x] = if (x / 7 % 2 == 0) 70 else 180
+    }
+
+    private fun discs(personMoved: Int, linesAndPerson: Boolean = true): IntArray {
         val w = STILL_WIDTH
         val h = STILL_HEIGHT
         val random = Random(3)
@@ -111,6 +228,7 @@ class StillAgainstPreviewTest {
                 }
             }
         }
+        if (!linesAndPerson) return image
         for (y in 0 until h) for (x in 0 until w) if ((x / 80 + y / 80) % 4 == 0 && x % 6 == 0) image[y * w + x] = 20
         val px = w / 2.0 + personMoved
         val py = h * 0.55
@@ -121,8 +239,50 @@ class StillAgainstPreviewTest {
                 image[y * w + x] = (110 + 50 * (x - px) / pr + stripes).roundToInt()
             }
         }
-        val sharp = ByteArray(w * h) { image[it].coerceIn(0, 255).toByte() }
-        return addNoise(smeared(sharp, w, h, smear, degrees), grain, 5)
+        return image
+    }
+
+    /** Averages the pixels at [offsets] from each pixel: the camera moving along them, or out of focus. */
+    private fun averaged(pixels: ByteArray, offsets: List<Pair<Int, Int>>): ByteArray {
+        val w = STILL_WIDTH
+        val h = STILL_HEIGHT
+        return ByteArray(w * h) { i ->
+            val x = i % w
+            val y = i / w
+            var sum = 0
+            for ((dx, dy) in offsets) sum += pixels[(y + dy).coerceIn(0, h - 1) * w + (x + dx).coerceIn(0, w - 1)].toInt() and 255
+            ((sum + offsets.size / 2) / offsets.size).toByte()
+        }
+    }
+
+    /** [steps] points along a closed path, [at] an angle from 0 to 2 pi. */
+    private fun path(steps: Int, at: (Double) -> Pair<Double, Double>): List<Pair<Int, Int>> = (0 until steps).map {
+        val (x, y) = at(2 * PI * it / steps)
+        x.roundToInt() to y.roundToInt()
+    }
+
+    /** Every offset within [radius]: a lens out of focus. */
+    private fun disc(radius: Int): List<Pair<Int, Int>> =
+        (-radius..radius).flatMap { dy -> (-radius..radius).map { dx -> dx to dy } }
+            .filter { (dx, dy) -> dx * dx + dy * dy <= radius * radius }
+
+    /** The camera turning about the lens by [degrees] during the exposure. */
+    private fun rolled(pixels: ByteArray, degrees: Double): ByteArray {
+        val w = STILL_WIDTH
+        val h = STILL_HEIGHT
+        val steps = 15
+        val turns = (0 until steps).map { Math.toRadians(degrees * (it / (steps - 1.0) - 0.5)) }.map { cos(it) to sin(it) }
+        return ByteArray(w * h) { i ->
+            val dx = i % w - w / 2.0
+            val dy = i / w - h / 2.0
+            var sum = 0
+            for ((c, s) in turns) {
+                val x = (w / 2.0 + dx * c - dy * s).roundToInt().coerceIn(0, w - 1)
+                val y = (h / 2.0 + dx * s + dy * c).roundToInt().coerceIn(0, h - 1)
+                sum += pixels[y * w + x].toInt() and 255
+            }
+            ((sum + steps / 2) / steps).toByte()
+        }
     }
 
     /** Averages [length] pixels along a line at [degrees]: the camera moving during the exposure. */

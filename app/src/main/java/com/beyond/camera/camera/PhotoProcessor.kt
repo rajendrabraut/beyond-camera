@@ -123,8 +123,8 @@ object PhotoProcessor {
         val steady by lazy {
             val judged = still?.let { bar.judge(it, rotation) } ?: return@lazy false
             bar.passes(judged).also {
-                note(String.format(Locale.US, "still %s: detail kept %.2f, steadiness %.2f",
-                    if (it) "steady" else "smeared", judged.kept, judged.steadiness))
+                note(String.format(Locale.US, "still %s: detail kept %.2f, steadiness %.2f, edge spread %.2f",
+                    if (it) "steady" else "smeared", judged.kept, judged.steadiness, judged.spread))
             }
         }
         if (edit == null || !edit.needed) {
@@ -150,8 +150,9 @@ object PhotoProcessor {
         }.ifEmpty { listOf(original) }
         val source = frames.first()
         val turn = if (source === original) instantRotation else rotation
-        // The finished photo must keep the detail of the frame it is made from. A still is not held to the instant
-        // photo's detail: how crisp a preview frame looks is the phone's own processing (see [Sharpness.STEADY]).
+        // The finished photo must keep the detail of the frame it is made from. A still is not held to [Sharpness.KEEP]
+        // of the instant photo's detail: how crisp a preview frame looks is the phone's own processing (see
+        // [Sharpness.replaces]).
         val sourceBar = if (source === original || !bar.preview) bar else Bar.of(source, turn, preview = false)
         return save(context, uri, frames, turn, edit, location, original, sourceBar)
     }
@@ -265,8 +266,8 @@ object PhotoProcessor {
      * scaled down the same way to [Sharpness.compareSize] of the published photo, so the full-resolution still's extra
      * pixels neither help nor hurt; what counts is whether the picture is as crisp. A version must keep at least
      * [Sharpness.KEEP] of the published photo's detail, except a camera still against an instant photo ([preview]):
-     * that is only checked for smear (see [Sharpness.STEADY]). When the published photo can't be read, nothing is
-     * checked.
+     * that must be steady, keep at least [Sharpness.FLOOR] of the detail and have crisp edges (see
+     * [Sharpness.replaces]). When the published photo can't be read, nothing is checked.
      */
     private class Bar private constructor(
         private val rotation: Int,
@@ -275,18 +276,21 @@ object PhotoProcessor {
         /** The published photo is a frame of the preview stream, and the stills judged against it are the camera's. */
         val preview: Boolean
     ) {
-        /** How a picture compares with the published photo (see [Sharpness.detailKept] and [Sharpness.steadiness]). */
-        class Judged(val kept: Float, val steadiness: Float) {
+        /**
+         * How a picture compares with the published photo (see [Sharpness.detailKept], [Sharpness.steadiness] and
+         * [Sharpness.edgeSpread]; NaN where they can't judge).
+         */
+        class Judged(val kept: Float, val steadiness: Float, val spread: Float) {
             companion object {
-                val SAME = Judged(1f, 1f)
-                val UNREADABLE = Judged(0f, 0f)
+                val SAME = Judged(1f, 1f, Float.NaN)
+                val UNREADABLE = Judged(0f, 0f, Float.NaN)
             }
         }
 
         /** True when the camera still [jpeg], turned upright by [rotation], may replace the published photo. */
         fun passes(jpeg: ByteArray, rotation: Int): Boolean = passes(judge(jpeg, rotation))
 
-        fun passes(judged: Judged): Boolean = Sharpness.replaces(judged.kept, judged.steadiness, preview)
+        fun passes(judged: Judged): Boolean = Sharpness.replaces(judged.kept, judged.steadiness, judged.spread, preview)
 
         /**
          * True when [bitmap], finished by the app from a frame of the same kind as the published photo and turned
@@ -342,7 +346,7 @@ object PhotoProcessor {
             val (w, h) = upright.fitSize(image.width, image.height)
             val bar = if (w == image.width && h == image.height) reference else Sharpness.measure(image.fitted(w, h))
             val measured = Sharpness.measure(upright.fitted(w, h))
-            return Judged(measured.detailKept(bar), measured.steadiness(bar))
+            return Judged(measured.detailKept(bar), measured.steadiness(bar), measured.edgeSpread(bar))
         }
 
         companion object {

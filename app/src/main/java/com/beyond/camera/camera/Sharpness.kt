@@ -114,7 +114,11 @@ internal class Sharpness private constructor(
      * Gradient energy above the noise, per pixel, per cell, along each of [DIRECTIONS] directions, in pairs at right
      * angles: across (to the right) and down, down-right and up-right.
      */
-    private val directed: Array<FloatArray>
+    private val directed: Array<FloatArray>,
+    /** Squared differences between pixels one apart (across and down) above the noise, per pixel, per cell. */
+    private val near: FloatArray,
+    /** The same between pixels two apart. */
+    private val far: FloatArray
 ) {
     /**
      * Share of [reference]'s detail this picture keeps: 1 when equal, below 1 when softer, above 1 when sharper.
@@ -143,51 +147,113 @@ internal class Sharpness private constructor(
 
     /**
      * How evenly this picture keeps [reference]'s detail in directions at right angles: of across and down, and of the
-     * two diagonals, the smaller share kept over the larger, whichever pair is less even. 1 when both directions of
-     * each pair keep the same share, below 1 when the camera moved: a smear wipes out the detail along the movement
-     * and leaves the detail across it.
+     * two diagonals, the smaller share kept over the larger, whichever pair is less even, over the whole picture and
+     * over each ninth of it (a turn of the phone smears each part a different way). 1 when both directions of each pair
+     * keep the same share, below 1 when the camera moved: a smear wipes out the detail along the movement and leaves
+     * the detail across it. Only cells where [reference] shows detail both ways of a pair count for it: in blinds or
+     * print a smear along the stripes keeps their look, and their detail would hide the smear elsewhere.
      *
      * Unlike [detailKept] this doesn't depend on how crisp either picture was made. A phone's preview stream (where
      * the instant photo comes from) is edge-enhanced and noise-reduced at its own strength, which makes a steady
      * full-resolution still keep anything from about half to more than all of its detail; both act the same way in
-     * every direction, so the balance stays near 1. Returns 1 when too few cells show texture in both to judge.
+     * every direction, so the balance stays near 1. A blur that takes about as much in every direction (out of focus,
+     * the phone moving in a circle) keeps it near 1 too: see [edgeSpread].
+     *
+     * Returns 1 when too few cells show texture in both to judge, like [detailKept], and NaN ("can't judge") when too
+     * few show detail both ways of a pair, as in a picture of stripes alone: then a smear across them can't be told
+     * from their own shape, and only the detail kept can judge it.
      */
     fun steadiness(reference: Sharpness): Float {
         require(width == reference.width && height == reference.height) { "Compare pictures of the same size." }
-        val kept = DoubleArray(DIRECTIONS)
-        val total = DoubleArray(DIRECTIONS)
-        var cells = 0
+        val kept = Array(REGIONS) { DoubleArray(DIRECTIONS) }
+        val total = Array(REGIONS) { DoubleArray(DIRECTIONS) }
+        val counted = Array(REGIONS) { IntArray(PAIRS) }
+        val judged = BooleanArray(contrast.size) { i ->
+            !clipped[i] && !reference.clipped[i] && reference.contrast[i] >= MIN_CONTRAST && contrast[i] >= MIN_CONTRAST / 4
+        }
+        val cells = judged.count { it }
+        // A cell's detail along a pair counts when the stronger direction has at least FAINT of the picture's average:
+        // a smoothly shaded surface has a trace of detail, mostly noise the two pictures render differently.
+        val average = DoubleArray(PAIRS) { pair ->
+            if (cells == 0) 0.0 else contrast.indices.filter { judged[it] }.sumOf { i ->
+                max(reference.directed[2 * pair][i], reference.directed[2 * pair + 1][i]).toDouble() / reference.contrast[i]
+            } / cells
+        }
         for (i in contrast.indices) {
-            if (clipped[i] || reference.clipped[i]) continue
-            if (reference.contrast[i] < MIN_CONTRAST || contrast[i] < MIN_CONTRAST / 4) continue
-            cells++
-            for (d in 0 until DIRECTIONS) {
-                val wanted = reference.directed[d][i] / reference.contrast[i]
-                if (wanted <= 0f) continue
-                kept[d] += min(directed[d][i] / contrast[i], 2 * wanted)
-                total[d] += wanted
+            if (!judged[i]) continue
+            val region = (i / COLUMNS) * REGION_ROWS / ROWS * REGION_COLUMNS + (i % COLUMNS) * REGION_COLUMNS / COLUMNS
+            for (pair in 0 until PAIRS) {
+                val one = 2 * pair
+                val other = one + 1
+                val wantedOne = reference.directed[one][i] / reference.contrast[i]
+                val wantedOther = reference.directed[other][i] / reference.contrast[i]
+                val most = max(wantedOne, wantedOther)
+                if (min(wantedOne, wantedOther) <= BOTH_WAYS * most || most < FAINT * average[pair]) continue
+                counted[region][pair]++
+                for (d in one..other) {
+                    val wanted = reference.directed[d][i] / reference.contrast[i]
+                    kept[region][d] += min(directed[d][i] / contrast[i], 2 * wanted)
+                    total[region][d] += wanted
+                }
             }
         }
-        if (cells < MIN_CELLS || total.any { it <= 0.0 }) return 1f
-        // Each direction against the one at right angles to it: across against down, and diagonal against diagonal.
-        // JPEG compression keeps less of the diagonal detail than of the rest, but the same in both diagonals.
+        if (cells < MIN_CELLS) return 1f
+        // The whole picture and each region with enough cells: the least even of all.
         var balance = 1.0
-        for (d in 0 until DIRECTIONS step 2) {
-            val one = kept[d] / total[d]
-            val other = kept[d + 1] / total[d + 1]
-            val most = max(one, other)
-            balance = min(balance, if (most <= 0.0) 0.0 else min(one, other) / most)
+        for (pair in 0 until PAIRS) {
+            val one = 2 * pair
+            val other = one + 1
+            if (counted.sumOf { it[pair] } < MIN_CELLS) return Float.NaN
+            balance = min(balance, balanceOf(kept.sumOf { it[one] }, total.sumOf { it[one] },
+                kept.sumOf { it[other] }, total.sumOf { it[other] }))
+            for (r in 0 until REGIONS) {
+                if (counted[r][pair] < MIN_REGION_CELLS) continue
+                balance = min(balance, balanceOf(kept[r][one], total[r][one], kept[r][other], total[r][other]))
+            }
         }
         return balance.toFloat()
     }
 
+    private fun balanceOf(keptOne: Double, totalOne: Double, keptOther: Double, totalOther: Double): Double {
+        val one = keptOne / totalOne
+        val other = keptOther / totalOther
+        val most = max(one, other)
+        return if (most <= 0.0) 0.0 else min(one, other) / most
+    }
+
     /**
-     * True when a camera still measured as this may replace the photo measured as [reference]. When [reference] is a
-     * frame of the preview stream, only smear counts (see [steadiness]): how crisp the preview looks is the phone's own
-     * processing. Otherwise the still must keep the detail (see [KEEP]).
+     * How far this picture's edges spread where [reference] shows crisp ones: the energy of differences between pixels
+     * two apart over that between neighbours, about 2 for an edge one pixel wide and nearing 4 the wider it is, as
+     * when out of focus. Unlike [detailKept] it reads this picture alone, so it doesn't depend on how the phone
+     * processed [reference]; [reference] only picks the cells: crisp ones (at most [CRISP]) with detail both across and
+     * down (stripes look alike however blurred). NaN ("can't judge") when too few cells qualify.
+     */
+    fun edgeSpread(reference: Sharpness): Float {
+        require(width == reference.width && height == reference.height) { "Compare pictures of the same size." }
+        var spread = 0.0
+        var detail = 0.0
+        var cells = 0
+        for (i in contrast.indices) {
+            if (clipped[i] || reference.clipped[i]) continue
+            if (reference.contrast[i] < MIN_CONTRAST || contrast[i] < MIN_CONTRAST / 4) continue
+            if (reference.near[i] <= 0f || reference.far[i] > CRISP * reference.near[i]) continue
+            val across = reference.directed[0][i]
+            val down = reference.directed[1][i]
+            if (min(across, down) <= BOTH_WAYS * max(across, down)) continue
+            spread += far[i]
+            detail += near[i]
+            cells++
+        }
+        return if (cells < MIN_CELLS || detail <= 0.0) Float.NaN else (spread / detail).toFloat()
+    }
+
+    /**
+     * True when a camera still measured as this may replace the photo measured as [reference]; see the other
+     * [replaces]. When [reference] is a frame of the preview stream (true [preview]), how crisp it looks is the phone's
+     * own processing, so the still is judged by [steadiness], [FLOOR] and [edgeSpread]; otherwise by [KEEP].
      */
     fun replaces(reference: Sharpness, preview: Boolean): Boolean =
-        replaces(detailKept(reference), steadiness(reference), preview)
+        replaces(detailKept(reference), steadiness(reference), edgeSpread(reference), preview)
 
     companion object {
         /**
@@ -213,15 +279,59 @@ internal class Sharpness private constructor(
          * lowest steadiness for lines a few pixels apart, which the two pictures, scaled down differently, render a
          * little differently); smeared by 24 to 30 pixels, as when the phone is lowered during the still, 0.04 to
          * 0.46 at any angle; by 9 pixels 0.11 to 0.68; by 5 pixels 0.23 to 0.92. So 0.7 lets every steady still
-         * through and rejects a smear from about 9 pixels in any direction; a smaller one can pass.
+         * through and rejects a smear from about 9 pixels in any direction; a smaller one can pass. Since [steadiness]
+         * counts only cells with detail both ways and also judges each ninth of the picture, a simulation at 1600 x 1200
+         * (discs, print, blinds over 60 % of the frame; grain of 4 and 12 levels) measured a steady still 0.85 to 0.99,
+         * smeared by 24 to 28 pixels 0.01 to 0.43, by 9 pixels 0.09 to 0.62, turned by 2 degrees 0.04 to 0.35. Not
+         * enough alone: a blur about equal in every direction keeps it high, hence [FLOOR] and [SPREAD].
          */
         const val STEADY = 0.7f
 
-        private const val DIRECTIONS = 4
+        /**
+         * Against a frame of the preview stream a camera still must also keep at least this share of its detail. In
+         * the simulation of [STEADY] (discs, print, and blinds over 60 % of the frame; grain of 4 and 12 levels) a
+         * steady still kept 0.48 to 1.46 whatever the preview's processing, the least against a strongly edge-enhanced
+         * one with heavy grain; a still blurred about as much in every direction by 6 pixels (the phone moving in a
+         * circle or trembling both ways, or out of focus) 0.12 to 0.57. So 0.45 keeps every steady still and is a
+         * backstop below [SPREAD], which catches even blurs that keep more against a soft preview.
+         */
+        const val FLOOR = 0.45f
 
-        /** See [Sharpness.replaces]: [kept] is the still's [detailKept], [steadiness] its [steadiness]. */
-        fun replaces(kept: Float, steadiness: Float, preview: Boolean): Boolean =
-            if (preview) steadiness >= STEADY else kept >= KEEP
+        /**
+         * Against a frame of the preview stream a camera still's [edgeSpread] must be at most this. In the simulation
+         * of [FLOOR] a steady still measured 1.8 to 2.5, and 3.0 with its lens blurring by 2 pixels; blurred by 4
+         * pixels (out of focus) 3.2 to 4.0, by 6 pixels in a circle, trembling or out of focus 3.3 to 5.4.
+         */
+        const val SPREAD = 3.1f
+
+        private const val DIRECTIONS = 4
+        private const val PAIRS = DIRECTIONS / 2
+
+        /** [edgeSpread] counts cells whose [reference] spreads at most this. */
+        private const val CRISP = 3f
+
+        /** See [steadiness]. */
+        private const val FAINT = 0.1
+
+        /** A cell shows detail both ways of a pair when the lesser direction has more than this share of the greater. */
+        private const val BOTH_WAYS = 0.2f
+
+        // [steadiness] also judges each ninth of the picture with at least MIN_REGION_CELLS of its 48 cells.
+        private const val REGION_COLUMNS = 3
+        private const val REGION_ROWS = 3
+        private const val REGIONS = REGION_COLUMNS * REGION_ROWS
+        private const val MIN_REGION_CELLS = 12
+
+        /**
+         * See [Sharpness.replaces]: [kept] is the still's [detailKept], [steadiness] its [steadiness], [spread] its
+         * [edgeSpread]. Against a preview frame the still must be steady (at least [STEADY]), keep at least [FLOOR] of
+         * the detail and not spread its edges past [SPREAD]; when [steadiness] can't judge (NaN) it must keep [KEEP],
+         * as against any other photo. An [edgeSpread] that can't judge (NaN) doesn't count.
+         */
+        fun replaces(kept: Float, steadiness: Float, spread: Float, preview: Boolean): Boolean = when {
+            !preview || steadiness.isNaN() -> kept >= KEEP
+            else -> steadiness >= STEADY && kept >= FLOOR && !(spread > SPREAD)
+        }
 
         /**
          * Size at which a finished photo is compared with the photo it replaces: three quarters of the latter, at most
@@ -264,6 +374,7 @@ internal class Sharpness private constructor(
             val cellX = IntArray(width) { min(COLUMNS - 1, it * COLUMNS / width) }
             val cellY = IntArray(height) { min(ROWS - 1, it * ROWS / height) }
             val gradient = DoubleArray(cells)
+            val farGradient = DoubleArray(cells)
             val sum = DoubleArray(cells)
             val squares = DoubleArray(cells)
             val count = IntArray(cells)
@@ -287,6 +398,9 @@ internal class Sharpness private constructor(
                     histogram[min(g, 1023)]++
                     val cell = cellRow + cellX[x]
                     gradient[cell] += g.toDouble()
+                    val farX = (pixels[row + if (x + 2 < width) x + 2 else x - 2].toInt() and 255) - p
+                    val farY = (pixels[(if (y + 2 < height) row + 2 * width else row - 2 * width) + x].toInt() and 255) - p
+                    farGradient[cell] += (farX * farX + farY * farY).toDouble()
                     val dd = (pixels[below + next].toInt() and 255) - p
                     val du = (pixels[above + next].toInt() and 255) - p
                     addDirected(directedGradient, directedHistogram, 0, cell, dx * dx)
@@ -300,8 +414,11 @@ internal class Sharpness private constructor(
                 }
             }
             val noise = min(MAX_NOISE, NOISE_PER_MEDIAN * median(histogram, width * height))
+            // Noise is the same in every direction; texture can fill the median of some (blinds, print), so the least.
+            // Capped at grain of about 11 levels, as a strongly edge-enhanced preview frame makes of grain of 6.
+            val directedNoise = min(MAX_NOISE,
+                NOISE_PER_MEDIAN_ONE * directedHistogram.minOf { median(it, width * height) })
             val directed = Array(DIRECTIONS) { d ->
-                val directedNoise = min(MAX_NOISE / 2, NOISE_PER_MEDIAN_ONE * median(directedHistogram[d], width * height))
                 FloatArray(cells) { i ->
                     if (count[i] == 0) 0f else max(0.0, directedGradient[d][i] / count[i] - directedNoise).toFloat()
                 }
@@ -320,7 +437,14 @@ internal class Sharpness private constructor(
                 contrast[i] = max(0.0, squares[i] / n - mean * mean - noise / 4).toFloat()
                 clipped[i] = extremes[i] * 50 > n // more than 2% of the cell
             }
-            return Sharpness(width, height, energy, contrast, clipped, directed)
+            // Noise adds the same to differences one and two pixels apart: twice that of one direction, across and down.
+            val near = FloatArray(cells) { i ->
+                if (count[i] == 0) 0f else max(0.0, gradient[i] / count[i] - 2 * directedNoise).toFloat()
+            }
+            val far = FloatArray(cells) { i ->
+                if (count[i] == 0) 0f else max(0.0, farGradient[i] / count[i] - 2 * directedNoise).toFloat()
+            }
+            return Sharpness(width, height, energy, contrast, clipped, directed, near, far)
         }
 
         private fun addDirected(gradient: Array<DoubleArray>, histogram: Array<IntArray>, d: Int, cell: Int, g: Int) {
