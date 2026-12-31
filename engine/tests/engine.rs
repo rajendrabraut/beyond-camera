@@ -217,3 +217,163 @@ fn finishing_follows_the_light_of_the_photo() {
     let off = adapt(&read(&backlit), &Params { adapt: 0.0, ..photo });
     assert_eq!(off.shadows, photo.shadows);
 }
+
+
+// Sharpness: a finished photo is never softer than the frame it came from. Detail is measured as the 5x5 high-pass
+// (a pixel minus the mean of its 5x5 square) projected on that of the clean scene, so grain doesn't count as detail.
+
+const PHOTO: Params = Params { shadows: 0.22, highlights: 0.3, chroma: 0.45, sharpen: 0.25, saturation: 1.04, gain: 1.0, grain: 0.6, adapt: 1.0 };
+const LOW_LIGHT: Params = Params { shadows: 0.32, highlights: 0.35, chroma: 0.75, sharpen: 0.3, saturation: 1.05, gain: 1.15, grain: 0.75, adapt: 1.0 };
+const HDR: Params = Params { shadows: 0.48, highlights: 0.62, chroma: 0.5, sharpen: 0.3, saturation: 1.08, gain: 1.0, grain: 0.6, adapt: 1.0 };
+
+/// Leaves, fabric or paper: detail at sizes from 4 to 20 pixels, mostly within 2 either way of 0.
+fn leaves(x: f32, y: f32) -> f32 {
+    (1..6)
+        .map(|k| {
+            let f = 0.22 * 1.45f32.powi(k);
+            (x * f + k as f32).sin() * (y * f * 1.1 - k as f32).cos() / (k as f32).sqrt()
+        })
+        .sum()
+}
+
+/// Each pixel averages the scene over its own square, seen from `(dx, dy)`: how a sensor pixel takes in light.
+fn sampled(seed: u64, noise: f32, (dx, dy): (f32, f32), scene: impl Fn(f32, f32) -> f32) -> Vec<u8> {
+    paint(seed, noise, move |x, y| {
+        let mut sum = 0.0;
+        for j in 0..4 {
+            for i in 0..4 {
+                sum += scene(x + dx + (i as f32 + 0.5) / 4.0, y + dy + (j as f32 + 0.5) / 4.0);
+            }
+        }
+        sum / 16.0
+    })
+}
+
+/// Green minus its 5x5 mean: the fine detail of a picture.
+fn high_pass(px: &[u8]) -> Vec<f32> {
+    let g = |x: usize, y: usize| px[(y * W + x) * 4 + 1] as f32;
+    let mut out = vec![0f32; W * H];
+    for y in 2..H - 2 {
+        for x in 2..W - 2 {
+            let mean = (0..25).map(|k| g(x + k % 5 - 2, y + k / 5 - 2)).sum::<f32>() / 25.0;
+            out[y * W + x] = g(x, y) - mean;
+        }
+    }
+    out
+}
+
+/// Share of the clean picture's fine detail that `got` shows in a box (1 = all of it, more when it was sharpened).
+fn detail(got: &[u8], clean: &[u8], (x0, y0, x1, y1): (usize, usize, usize, usize)) -> f32 {
+    let (a, b) = (high_pass(got), high_pass(clean));
+    let (mut ab, mut bb) = (0f64, 0f64);
+    for k in (y0..y1).flat_map(|y| (x0..x1).map(move |x| y * W + x)) {
+        ab += (a[k] * b[k]) as f64;
+        bb += (b[k] * b[k]) as f64;
+    }
+    (ab / bb) as f32
+}
+
+/// RMS of the 5x5 high-pass in a box.
+fn high_energy(px: &[u8], (x0, y0, x1, y1): (usize, usize, usize, usize)) -> f32 {
+    let a = high_pass(px);
+    let sum: f64 = (y0..y1).flat_map(|y| (x0..x1).map(move |x| y * W + x)).map(|k| (a[k] as f64).powi(2)).sum();
+    (sum / ((x1 - x0) * (y1 - y0)) as f64).sqrt() as f32
+}
+
+/// The frame the merge builds on.
+fn reference(frames: &[Vec<u8>], hdr: bool) -> usize {
+    use beyond_engine::merge::{Burst, Luma};
+    let mut burst = Burst::new(W, H, hdr);
+    for px in frames {
+        burst.add(Luma::quarter(Rgba { w: W, h: H, px }));
+    }
+    burst.align();
+    burst.reference
+}
+
+#[test]
+fn faint_texture_in_a_single_photo_stays_sharp() {
+    // Detail of a few levels in a photo the phone already denoised: the grain filter must not take it for grain.
+    // In 1.5.0 finishing kept 41% of it (grain 0.8), because the texture itself was measured as grain.
+    let scene = |x: f32, y: f32| 130.0 + 4.0 * leaves(x, y);
+    let clean = paint(1, 0.0, scene);
+    let area = (8, 8, W - 8, H - 8);
+    for noise in [0.8, 1.6] {
+        let source = paint(1, noise, scene);
+        let mut px = source.clone();
+        finish::finish(W, H, &mut px, &PHOTO, None);
+        let kept = detail(&px, &clean, area);
+        let energy = high_energy(&px, area) / high_energy(&source, area);
+        assert!(kept > 0.9 && energy > 0.9, "grain {noise}: detail {kept}, high-pass energy {energy}");
+    }
+}
+
+/// Fine texture on the right and a plain wall on the left, where grain shows.
+fn handheld(x: f32, y: f32) -> f32 {
+    if x < 72.0 { 120.0 } else { 120.0 + 5.0 * leaves(x, y) }
+}
+const TEXTURE: (usize, usize, usize, usize) = (96, 24, W - 24, H - 24);
+const WALL: (usize, usize, usize, usize) = (12, 24, 56, H - 24);
+/// Where a hand holding the phone puts each frame, in pixels.
+const HAND: [(f32, f32); 5] = [(0.0, 0.0), (0.4, 0.3), (0.7, -0.6), (1.3, 0.45), (-0.55, 1.2)];
+
+/// Merged and single-frame results of a burst with the reference's clean picture: (merged, single, captured) detail,
+/// and grain on the wall (merged, single).
+fn sharp_and_clean(
+    frames: &[Vec<u8>], clean: impl Fn(usize) -> Vec<u8>, p: &Params, hdr: bool,
+) -> ([f32; 3], [f32; 2]) {
+    let r = reference(frames, hdr);
+    let clean = clean(r);
+    let merged = merge(frames, p, hdr, false).2;
+    let single = process(W, H, &[&frames[r]], p, hdr, false).2;
+    let kept = |px: &[u8]| detail(px, &clean, TEXTURE);
+    ([kept(&merged), kept(&single), kept(&frames[r])], [stats(W, &merged, WALL).1, stats(W, &single, WALL).1])
+}
+
+#[test]
+fn a_handheld_burst_is_as_sharp_as_its_best_frame_and_cleaner() {
+    // Each frame sees the scene from a little further along, by parts of a pixel.
+    let frames: Vec<_> = HAND.iter().enumerate().map(|(i, &d)| sampled(i as u64 + 1, 2.0, d, handheld)).collect();
+    let ([merged, single, captured], [grain, grain_single]) =
+        sharp_and_clean(&frames, |r| sampled(0, 0.0, HAND[r], handheld), &LOW_LIGHT, false);
+    // In 1.5.0 the merge kept under half of the detail (0.48), and finishing the best frame alone a third.
+    let sharp = merged >= single && merged >= 0.9 * captured;
+    assert!(sharp, "detail: merged {merged}, best frame finished {single}, as captured {captured}");
+    assert!(grain < grain_single, "grain: merged {grain}, best frame finished {grain_single}");
+}
+
+#[test]
+fn shaken_frames_do_not_soften_the_burst() {
+    // Four of five frames smeared over 4 pixels, as a longer exposure in a moving hand does.
+    let blurred = |x: f32, y: f32| (0..8).map(|k| handheld(x + 4.0 * (k as f32 / 7.0 - 0.5), y)).sum::<f32>() / 8.0;
+    let frames: Vec<_> = HAND
+        .iter()
+        .enumerate()
+        .map(|(i, &d)| if i == 0 { sampled(1, 2.0, d, handheld) } else { sampled(i as u64 + 1, 2.0, d, blurred) })
+        .collect();
+    let ([merged, single, captured], [grain, grain_single]) =
+        sharp_and_clean(&frames, |r| sampled(0, 0.0, HAND[r], handheld), &LOW_LIGHT, false);
+    // In 1.5.0 the merge kept 0.31 of the detail.
+    let sharp = merged >= single && merged >= 0.9 * captured;
+    assert!(sharp, "detail: merged {merged}, sharp frame finished {single}, as captured {captured}");
+    assert!(grain < grain_single, "grain: merged {grain}, sharp frame finished {grain_single}");
+}
+
+#[test]
+fn hdr_of_a_handheld_burst_is_as_sharp_as_its_normal_frame_and_cleaner() {
+    // Mid-tones with fine texture, at three exposures, each from a slightly different place.
+    let light = |x: f32, y: f32| if x < 72.0 { 0.2 } else { 0.2 * (1.0 + 0.09 * leaves(x, y)) };
+    let shot = |seed: u64, noise: f32, exposure: f32, d: (f32, f32)| {
+        sampled(seed, noise, d, move |x, y| {
+            let c = (light(x, y) * exposure).min(1.0);
+            255.0 * if c <= 0.0031308 { c * 12.92 } else { 1.055 * c.powf(1.0 / 2.4) - 0.055 }
+        })
+    };
+    let frames = vec![shot(1, 1.5, 1.0, HAND[0]), shot(2, 1.5, 0.25, HAND[1]), shot(3, 1.5, 4.0, HAND[2])];
+    let ([merged, single, captured], [grain, grain_single]) =
+        sharp_and_clean(&frames, |_| shot(0, 0.0, 1.0, HAND[0]), &HDR, true);
+    // In 1.5.0 the merge kept 0.40 of the detail against 0.50 for the normal frame alone.
+    let sharp = merged >= single && merged >= 0.9 * captured;
+    assert!(sharp, "detail: merged {merged}, normal frame finished {single}, as captured {captured}");
+    assert!(grain < grain_single, "grain: merged {grain}, normal frame finished {grain_single}");
+}

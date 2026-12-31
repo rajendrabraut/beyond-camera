@@ -8,6 +8,9 @@
 | Sharpening threshold was set before brightening, so grain was sharpened | `BurstEngine.sharpen` | Threshold measured after the tone curve |
 | The full-resolution still was requested only after the instant photo was encoded and saved | `CameraScreen.capturePhoto` | Requested at the tap |
 | A blurred still always replaced the sharp instant photo | `PhotoProcessor.finish` | Heavily smeared stills are dropped |
+| The smear check was skipped whenever extra frames were merged (HDR, dim light, small cameras), looked at 640 pixels and reacted only to a still with less than half the detail; nothing checked the finished photo | `PhotoProcessor.finish` | `Sharpness`: every version that replaces a photo (plain still, merge, finished photo) must keep 85% of its detail, compared at 3/4 of its size; else the next simpler one, else the first photo stays |
+| HDR's brighter frame could be 1/20 s without stabilisation (1/10 s with), so its shadows smeared | `BracketPlan` | 1/30 s, and 1/15 s with stabilisation; smeared bracket frames are left out of the merge |
+| Portrait scaled 12 MP photos down to 3264 pixels with a soft filter | `PhotoProcessor.decodeUpright` | Full size up to about 16 MP; above that halved by the decoder |
 | Night used 3 ordinary auto exposures and never asked for optical stabilisation | `CameraEngine` | `NightExposure` plan, stabilisation in all photo modes |
 | Dim light allowed the slowest frame rate offered (for example 7 fps, 1/7 s) | `CameraEngine.bind` | Ranges stopping at 15 fps or above are preferred |
 | iOS asked for speed over quality, at the default photo size | `CameraController.swift` | Best quality and largest size |

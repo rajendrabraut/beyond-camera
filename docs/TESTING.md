@@ -26,6 +26,20 @@ Phone checklist (not yet done):
 15. Switch Photo, Video and Portrait quickly: the last picture fades into the new live view; no black flash.
 16. A backlit person and a dim, flat room: shadows lifted, faces not dark, no bright halo around the person.
 
+Sharpness when the finished photo replaces the first version (best on a low-end phone without optical
+stabilisation). Hold the phone by hand, aim at text or leaves, take the photo, tap the thumbnail at once and zoom
+in to 100 % while "Enhancing" shows; keep the zoom until it goes. The finished photo must be as sharp or sharper,
+never softer. Then repeat while lowering the phone right after the tap: the photo stays sharp (it may stay the
+smaller first version).
+
+17. Photo, daylight and indoors.
+18. HDR on, a room with a bright window: also the shadows (from the brighter frame) show no double or smeared edges.
+19. Portrait with a person: the person is as sharp as in the first version; a 12 to 16 MP photo keeps its full size
+    (photo details in the gallery).
+20. Photo in a dim room (low-light badge): the finished photo is cleaner and as sharp.
+21. Night, handheld: the finished photo is as sharp as the first one saved.
+22. Photo held upright, then shared to WhatsApp and to a Windows PC by cable: the finished photo stands upright in both, not on its side.
+
 Desktop: `npm test` covers the engine. `npm run smoke` drives the real app with a simulated webcam; CI runs it on the
 installed Windows and Linux packages. Still to do with a real webcam: Photo, HDR with a bright window, each Pro control,
 a long time-lapse, Dual with two webcams, Night in a dark room, a video with sound,

@@ -28,18 +28,28 @@ pub fn measure(image: Rgba, other: Option<(Rgba, i32, i32)>) -> Noise {
             if ox < 0 || oy < 0 || ox as usize + TILE > other.map_or(w, |o| o.0.w) || oy as usize + TILE > other.map_or(h, |o| o.0.h) {
                 continue;
             }
-            let (mut diff, mut mean) = (0, 0);
+            let (mut diff, mut fine, mut mean) = (0, 0, 0);
+            let mut row = [0i32; TILE + 2 * LAG];
             for j in 0..TILE {
+                row.iter_mut().enumerate().for_each(|(i, v)| *v = image.luma(x + i, y + j));
                 for i in 0..TILE {
-                    let a = image.luma(x + i, y + j);
+                    let a = row[i];
                     mean += a;
-                    diff += match other {
-                        Some((o, ..)) => (a - o.luma(ox as usize + i, oy as usize + j)).abs(),
+                    match other {
+                        Some((o, ..)) => diff += (a - o.luma(ox as usize + i, oy as usize + j)).abs(),
                         // Three points, so an even slope (sky, a lit wall) cancels out.
-                        None => (a - 2 * image.luma(x + i + LAG, y + j) + image.luma(x + i + 2 * LAG, y + j)).abs(),
-                    };
+                        None => {
+                            diff += (a - 2 * row[i + LAG] + row[i + 2 * LAG]).abs();
+                            fine += (a - 2 * row[i + 1] + row[i + 2]).abs();
+                        }
+                    }
                 }
             }
+            // Leaves, fabric or lettering that fill a tile change more over three pixels than over one, so in one
+            // frame they read as grain at LAG; next-pixel differences see much less of them. Grain shows about the
+            // same at both, or less at one pixel when the camera smeared it. The smaller of the two is the safer
+            // reading: grain left behind costs less than detail smoothed away.
+            let diff = if other.is_some() { diff } else { diff.min(fine) };
             let mean = mean as usize / (TILE * TILE);
             if (3..=250).contains(&mean) {
                 found[mean * BINS / 256].push(diff as f32 / scale);

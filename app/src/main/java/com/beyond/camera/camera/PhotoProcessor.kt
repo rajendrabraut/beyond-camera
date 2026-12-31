@@ -48,7 +48,13 @@ object PhotoProcessor {
         ExifInterface.TAG_WHITE_BALANCE
     )
 
-    private const val PROBE_WIDTH = 640
+    /**
+     * Portrait keeps the whole photo up to about 16 MP (4656 x 3496 is 16.3 MP): scaling it down to a fixed size would
+     * soften it. Above that (48 MP and up) the photo and the blurred result take 4 bytes a pixel each, and turning it
+     * upright briefly needs a second copy: close to 400 MB at 48 MP, more than a phone with little memory has. Such
+     * photos are halved per side by the decoder, which keeps them sharp.
+     */
+    private const val PORTRAIT_MAX_PIXELS = 17_000_000L
 
     data class Edit(
         val quality: Int,
@@ -93,8 +99,11 @@ object PhotoProcessor {
      *
      * [fullRes] is the full-resolution still taken right after an instant (preview-sized) save. When given,
      * it becomes the source instead of the published file, and [rotation] must be the still's rotation.
-     * With no [edit], the still simply replaces the instant photo. A still that came out badly smeared (the phone
-     * moved) is dropped and the sharp instant photo, turned by [instantRotation], is used instead.
+     * With no [edit], the still simply replaces the instant photo.
+     *
+     * Nothing replaces the published photo unless it keeps that photo's detail (see [Bar]): a still smeared by hand
+     * shake is dropped, a merge that came out softer gives way to the source alone, then to the plain still, and if
+     * all of them are softer the published photo stays as it is.
      */
     fun finish(
         context: Context,
@@ -108,75 +117,122 @@ object PhotoProcessor {
     ): Boolean {
         val original = context.contentResolver.openInputStream(uri)?.use { it.readBytes() } ?: return false
         val still = fullRes?.readBytes()
-        // With extra frames the merge already picks the sharpest one as its reference.
-        val useStill = still != null &&
-            (extraFrames.isNotEmpty() || rotation != instantRotation || !smeared(still, original))
-        val source = if (still != null && useStill) still else original
-        return render(context, uri, source, if (useStill) rotation else instantRotation, edit, location, extraFrames,
-            original, useStill)
+        val bar = Bar.of(original, instantRotation)
+        if (edit == null || !edit.needed) {
+            return still != null && bar.passes(still, rotation) &&
+                replaceWithStill(context, uri, still, rotation, location, original)
+        }
+        val enhance = edit.enhance
+        // Without an instant photo the published photo is the camera's first full-resolution still.
+        val primary = still ?: original
+        val extras = if (enhance != null) extraFrames.map { it.readBytes() } else emptyList()
+        val frames = when {
+            // Denoise: the sharpest full-resolution frames, sharpest first. The engine aligns the others to one of
+            // them, and a smeared frame would soften the merge.
+            enhance != null && enhance.kind == BurstEngine.Kind.DENOISE && extras.isNotEmpty() ->
+                sharpest(listOf(primary) + extras, rotation, bar, original)
+            // The still came out smeared (the phone moved): the sharp instant photo stays the source. HDR also needs
+            // its normal exposure first, so it doesn't merge around a smeared one.
+            still != null && !bar.passes(still, rotation) -> emptyList()
+            // HDR: the normal exposure first, then the darker and brighter frames that didn't smear.
+            extras.isNotEmpty() -> listOf(primary) + extras.filter { bar.passes(it, rotation) }
+            else -> listOf(primary)
+        }.ifEmpty { listOf(original) }
+        val turn = if (frames.first() === original) instantRotation else rotation
+        return save(context, uri, frames, turn, edit, location, original, bar)
     }
 
-    /** True when [still] shows far less detail than the [instant] photo of the same moment, compared at one size. */
-    private fun smeared(still: ByteArray, instant: ByteArray): Boolean {
-        val a = probe(still) ?: return false
-        val b = probe(instant) ?: return false
-        return b.isFarSharperThan(a)
+    /** The frames, sharpest first, that keep the published photo's detail and nearly the sharpest frame's. */
+    private fun sharpest(frames: List<ByteArray>, rotation: Int, bar: Bar, original: ByteArray): List<ByteArray> {
+        val scored = frames.map { it to if (it === original) 1f else bar.kept(it, rotation) }
+        val best = scored.maxOf { it.second }
+        return scored.filter { it.second >= Sharpness.KEEP && it.second >= best * Sharpness.KEEP }
+            .sortedByDescending { it.second }
+            .map { it.first }
     }
 
-    private fun probe(jpeg: ByteArray): FrameQuality? {
-        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size, bounds)
-        var sample = 1
-        while (bounds.outWidth / (sample * 2) >= PROBE_WIDTH) sample *= 2
-        val opts = BitmapFactory.Options().apply { inSampleSize = sample }
-        val decoded = BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size, opts) ?: return null
-        val height = PROBE_WIDTH * decoded.height / decoded.width
-        val small = Bitmap.createScaledBitmap(decoded, PROBE_WIDTH, height, true)
-        if (small != decoded) decoded.recycle()
-        val pixels = IntArray(PROBE_WIDTH * height)
-        small.getPixels(pixels, 0, PROBE_WIDTH, 0, 0, PROBE_WIDTH, height)
-        small.recycle()
-        return FrameQuality.measure(ByteArray(pixels.size) { luma(pixels[it]).toByte() }, PROBE_WIDTH, height)
-    }
-
-    private fun render(
+    /**
+     * Replaces the published photo with the first of these that keeps its detail: [frames] merged and finished,
+     * the source alone finished, the source with only the crop, date or background blur, the plain source.
+     */
+    private fun save(
         context: Context,
         uri: Uri,
-        source: ByteArray,
+        frames: List<ByteArray>,
         rotation: Int,
-        edit: Edit?,
+        edit: Edit,
         location: Location?,
-        extraFrames: List<File>,
         original: ByteArray,
-        useStill: Boolean
+        bar: Bar
     ): Boolean {
-        if (edit == null || !edit.needed) {
-            return if (!useStill) false else replaceWithStill(context, uri, source, rotation, location, original)
+        val source = frames.first()
+        val alone = listOf(source)
+        if (edit.enhance != null) {
+            if (frames.size > 1 && saveEdited(context, uri, frames, rotation, edit, location, original, bar)) return true
+            if (saveEdited(context, uri, alone, rotation, edit, location, original, bar)) return true
         }
-        val upright = edit.portrait || edit.square || edit.stampAt != null
-        var bitmap = when {
-            edit.portrait -> decodeUpright(Frame(source, rotation), 3264)
-            extraFrames.isNotEmpty() && edit.enhance != null ->
-                BurstEngine.process(listOf(source) + extraFrames.map { it.readBytes() }, edit.enhance)
-            edit.enhance != null -> BurstEngine.enhanceSingle(source, edit.enhance)
-            else -> decodeUpright(Frame(source, rotation), Int.MAX_VALUE)
-        }
+        // The source already kept the detail, and cropping, a date or a background blur don't soften it.
+        val plain = edit.copy(enhance = null)
+        if (plain.needed && saveEdited(context, uri, alone, rotation, plain, location, original, null)) return true
         // Without enough memory to finish it, the full-resolution still is worth more than the small instant photo.
-            ?: return useStill && replaceWithStill(context, uri, source, rotation, location, original)
+        return source !== original && replaceWithStill(context, uri, source, rotation, location, original)
+    }
+
+    /**
+     * Renders [edit] on [frames] (the first is the source, in its camera orientation with [rotation]) and replaces the
+     * published photo. Returns false, leaving the photo as it was, when memory runs out, Portrait finds no person and
+     * nothing else changes, or the result doesn't keep the detail of [bar] (no check when [bar] is null).
+     */
+    private fun saveEdited(
+        context: Context,
+        uri: Uri,
+        frames: List<ByteArray>,
+        rotation: Int,
+        edit: Edit,
+        location: Location?,
+        original: ByteArray,
+        bar: Bar?
+    ): Boolean {
+        val source = frames.first()
+        val enhance = edit.enhance
+        var upright = edit.portrait || edit.square || edit.stampAt != null
+        var bitmap = when {
+            edit.portrait -> decodeUpright(Frame(source, rotation), PORTRAIT_MAX_PIXELS)
+            frames.size > 1 && enhance != null -> BurstEngine.process(frames, enhance)
+            enhance != null -> BurstEngine.enhanceSingle(source, enhance)
+            else -> decodeUpright(Frame(source, rotation), Long.MAX_VALUE)
+        } ?: return false
 
         val output = MediaStoreSaver.tempFile(context, "jpg")
         try {
             if (edit.portrait) {
-                edit.enhance?.let { bitmap = BurstEngine.enhanceBitmap(bitmap, it) }
+                enhance?.let { bitmap = BurstEngine.enhanceBitmap(bitmap, it) }
+                // Checked before the background blur, which is meant to be soft.
+                if (bar != null && !bar.passes(bitmap, 0)) return false
                 val blurred = portrait(bitmap)
                 if (blurred != null) {
                     bitmap.recycle()
                     bitmap = blurred
-                } else if (edit.enhance == null && !edit.square && edit.stampAt == null) {
+                } else if (enhance == null && !edit.square && edit.stampAt == null) {
                     return false
                 }
-            } else if (upright && edit.enhance != null) {
-                bitmap = rotate(bitmap, rotation) ?: return false
+            } else {
+                // The engine returns the photo in its camera orientation; a plain decode is already upright.
+                if (bar != null && !bar.passes(bitmap, if (enhance != null) rotation else 0)) return false
+                // Saved upright in its pixels, not only through the EXIF orientation tag: a photo sent through a chat
+                // app, turned into a PNG or opened by an app that ignores the tag otherwise shows up sideways. Very
+                // large photos keep the tag, because turning them needs a second full copy in memory; so does a photo
+                // whose turn ran out of memory, unless it must be upright (square crop, date stamp).
+                val small = bitmap.width.toLong() * bitmap.height <= PORTRAIT_MAX_PIXELS
+                if (enhance != null && rotation % 360 != 0 && (upright || small)) {
+                    val turned = rotate(bitmap, rotation)
+                    if (turned != null) {
+                        bitmap = turned
+                        upright = true
+                    } else if (upright) {
+                        return false
+                    }
+                }
             }
             bitmap = decorate(bitmap, edit.square, edit.stampAt)
             if (!FileOutputStream(output).use { bitmap.compress(Bitmap.CompressFormat.JPEG, edit.quality, it) }) {
@@ -187,6 +243,138 @@ object PhotoProcessor {
         } finally {
             bitmap.recycle()
             output.delete()
+        }
+    }
+
+    /**
+     * The detail of the published photo: the bar that every version replacing it must clear, by keeping at least
+     * [Sharpness.KEEP] of it. Both are compared upright, scaled down the same way to [Sharpness.compareSize] of the
+     * published photo, so the full-resolution still's extra pixels neither help nor hurt; what counts is whether the
+     * picture is as crisp. When the published photo can't be read, nothing is checked.
+     */
+    private class Bar private constructor(
+        private val rotation: Int,
+        private val image: LumaImage?,
+        private val sharpness: Sharpness?
+    ) {
+        fun passes(jpeg: ByteArray, rotation: Int): Boolean = kept(jpeg, rotation) >= Sharpness.KEEP
+
+        fun passes(bitmap: Bitmap, rotation: Int): Boolean = kept(bitmap, rotation) >= Sharpness.KEEP
+
+        /** Share of the published photo's detail that [jpeg], turned upright by [rotation], keeps. */
+        fun kept(jpeg: ByteArray, rotation: Int): Float {
+            if (image == null) return 1f
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size, bounds)
+            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return 0f
+            val decoded = try {
+                BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size, BitmapFactory.Options().apply {
+                    // The decoder halves the size cleanly; the rest is averaged down in [LumaImage.fitted].
+                    inSampleSize = sampleFor(bounds.outWidth, bounds.outHeight, image.width, image.height)
+                    inPreferredConfig = Bitmap.Config.ARGB_8888
+                })
+            } catch (_: OutOfMemoryError) {
+                null
+            } ?: return 0f
+            return try {
+                compare(lumaOf(decoded, 1), rotation)
+            } catch (_: OutOfMemoryError) {
+                0f
+            } finally {
+                decoded.recycle()
+            }
+        }
+
+        /** Share of the published photo's detail that [bitmap], turned upright by [rotation], keeps. */
+        fun kept(bitmap: Bitmap, rotation: Int): Float {
+            if (image == null) return 1f
+            return try {
+                compare(lumaOf(bitmap, sampleFor(bitmap.width, bitmap.height, image.width, image.height)), rotation)
+            } catch (_: OutOfMemoryError) {
+                0f
+            }
+        }
+
+        private fun compare(camera: LumaImage, rotation: Int): Float {
+            val image = image ?: return 1f
+            val reference = sharpness ?: return 1f
+            // Normally both turn upright by their own rotation. If the phone turned past 45 degrees between the two,
+            // the still's pixels still face the way the instant photo's do.
+            val turn = when (image.landscape) {
+                landscapeAfter(camera, rotation) -> rotation
+                landscapeAfter(camera, this.rotation) -> this.rotation
+                else -> return 0f
+            }
+            val upright = camera.rotated(turn)
+            val (w, h) = upright.fitSize(image.width, image.height)
+            val bar = if (w == image.width && h == image.height) reference else Sharpness.measure(image.fitted(w, h))
+            return Sharpness.measure(upright.fitted(w, h)).detailKept(bar)
+        }
+
+        companion object {
+            fun of(jpeg: ByteArray, rotation: Int): Bar = try {
+                val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size, bounds)
+                val turned = rotation % 180 != 0
+                val (w, h) = Sharpness.compareSize(
+                    if (turned) bounds.outHeight else bounds.outWidth,
+                    if (turned) bounds.outWidth else bounds.outHeight
+                )
+                val decoded = BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size, BitmapFactory.Options().apply {
+                    inSampleSize = sampleFor(bounds.outWidth, bounds.outHeight, w, h)
+                    inPreferredConfig = Bitmap.Config.ARGB_8888
+                })
+                if (decoded == null) {
+                    Bar(rotation, null, null)
+                } else {
+                    val image = try {
+                        val upright = lumaOf(decoded, 1).rotated(rotation)
+                        val (fitW, fitH) = upright.fitSize(w, h)
+                        upright.fitted(fitW, fitH)
+                    } finally {
+                        decoded.recycle()
+                    }
+                    Bar(rotation, image, Sharpness.measure(image))
+                }
+            } catch (_: OutOfMemoryError) {
+                Bar(rotation, null, null)
+            } catch (_: Exception) {
+                Bar(rotation, null, null)
+            }
+
+            private fun landscapeAfter(image: LumaImage, degrees: Int): Boolean =
+                if (Math.floorMod(degrees, 180) == 0) image.width >= image.height else image.height >= image.width
+
+            /** The largest power-of-two reduction that keeps a picture at least [targetWidth] x [targetHeight]. */
+            private fun sampleFor(width: Int, height: Int, targetWidth: Int, targetHeight: Int): Int {
+                val long = max(width, height)
+                val short = min(width, height)
+                val targetLong = max(targetWidth, targetHeight)
+                val targetShort = min(targetWidth, targetHeight)
+                var sample = 1
+                while (long / (sample * 2) >= targetLong && short / (sample * 2) >= targetShort) sample *= 2
+                return sample
+            }
+
+            /** Brightness of [bitmap], each value the average of [bin] x [bin] pixels. Reads a few rows at a time. */
+            private fun lumaOf(bitmap: Bitmap, bin: Int): LumaImage {
+                val width = bitmap.width / bin
+                val height = bitmap.height / bin
+                val pixels = ByteArray(width * height)
+                val rows = IntArray(bitmap.width * bin)
+                val sums = IntArray(width)
+                val area = bin * bin
+                for (y in 0 until height) {
+                    bitmap.getPixels(rows, 0, bitmap.width, 0, y * bin, bitmap.width, bin)
+                    sums.fill(0)
+                    for (r in 0 until bin) {
+                        val offset = r * bitmap.width
+                        for (x in 0 until width * bin) sums[x / bin] += luma(rows[offset + x])
+                    }
+                    for (x in 0 until width) pixels[y * width + x] = ((sums[x] + area / 2) / area).toByte()
+                }
+                return LumaImage(pixels, width, height)
+            }
         }
     }
 
@@ -235,30 +423,19 @@ object PhotoProcessor {
         dst.saveAttributes()
     }
 
-    private fun decodeUpright(frame: Frame, maxLongSide: Int): Bitmap? = try {
+    /** Decodes [frame] upright, halving its size per side (in the decoder) only as often as needed for [maxPixels]. */
+    private fun decodeUpright(frame: Frame, maxPixels: Long): Bitmap? = try {
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeByteArray(frame.jpeg, 0, frame.jpeg.size, bounds)
         var sample = 1
-        while (max(bounds.outWidth, bounds.outHeight) / (sample * 2) >= maxLongSide) sample *= 2
+        while ((bounds.outWidth / sample).toLong() * (bounds.outHeight / sample) > maxPixels) sample *= 2
         val opts = BitmapFactory.Options().apply {
             inSampleSize = sample
             inPreferredConfig = Bitmap.Config.ARGB_8888
             inMutable = true
         }
-        var bitmap = BitmapFactory.decodeByteArray(frame.jpeg, 0, frame.jpeg.size, opts)
+        val bitmap = BitmapFactory.decodeByteArray(frame.jpeg, 0, frame.jpeg.size, opts)
         if (bitmap != null) {
-            val longSide = max(bitmap.width, bitmap.height)
-            if (longSide > maxLongSide) {
-                val scale = maxLongSide.toFloat() / longSide
-                val scaled = Bitmap.createScaledBitmap(
-                    bitmap,
-                    (bitmap.width * scale).roundToInt(),
-                    (bitmap.height * scale).roundToInt(),
-                    true
-                )
-                if (scaled != bitmap) bitmap.recycle()
-                bitmap = scaled
-            }
             rotate(bitmap, frame.rotation) ?: run {
                 bitmap.recycle()
                 null

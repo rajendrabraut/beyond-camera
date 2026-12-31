@@ -19,9 +19,10 @@ internal object BracketPlan {
         val light: Double get() = iso.toDouble() * exposureNs
     }
 
-    // Hand shake smears longer exposures: 1/20 s without optical stabilisation, 1/10 s with it.
-    private const val STEADY_NS = 50_000_000L
-    private const val STEADY_STABILIZED_NS = 100_000_000L
+    // Hand shake smears longer exposures, and a full-resolution still shows it: phones keep handheld frames at about
+    // 1/30 s or shorter without optical stabilisation, and about 1/15 s with it. The brighter frame gives the shadows.
+    private const val STEADY_NS = 33_333_333L
+    private const val STEADY_STABILIZED_NS = 66_666_666L
 
     /**
      * @param meteredIso ISO chosen by auto-exposure, including any boost after the sensor
