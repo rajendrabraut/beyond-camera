@@ -2,6 +2,7 @@ package com.beyond.camera.diagnostics
 
 import android.content.Context
 import android.graphics.BitmapFactory
+import android.net.Uri
 import android.os.Build
 import android.util.Base64
 import android.util.Log
@@ -58,9 +59,29 @@ internal object CaptureDiagnostics {
         enqueue(context, null, 0, mode, durationMs, null, false, startMs = startMs, finishMs = finishMs)
     }
 
+    /**
+     * What became of an instant photo in the background: whether the full-resolution still came, how it was judged,
+     * whether a finished version replaced the photo, and the size of the photo now at [uri]. Also written to logcat.
+     */
+    fun photoFinished(context: Context, uri: Uri?, mode: String, outcome: String) {
+        val app = context.applicationContext
+        io.execute {
+            val size = uri?.let { photoSize(app, it) }
+            val text = if (size == null) outcome else "$outcome; photo now ${size.first} x ${size.second}"
+            Log.i("CaptureDiagnostics", "$mode / $text")
+            enqueue(app, null, 0, "$mode / $text", 0, null, false, source = "finish")
+        }
+    }
+
+    private fun photoSize(context: Context, uri: Uri): Pair<Int, Int>? = runCatching {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        context.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
+        bounds.outWidth to bounds.outHeight
+    }.getOrNull()?.takeIf { it.first > 0 && it.second > 0 }
+
     private fun enqueue(context: Context, jpeg: ByteArray?, rotation: Int, mode: String,
         elapsedMs: Long, frameAgeMs: Long?, earlier: Boolean, timing: PhotoTiming? = null,
-        startMs: Long? = null, finishMs: Long? = null) {
+        startMs: Long? = null, finishMs: Long? = null, source: String? = null) {
         val app = context.applicationContext
         val key = prefs(app).getString(KEY, null) ?: return
         val id = "${System.currentTimeMillis()}-${UUID.randomUUID()}"
@@ -73,7 +94,7 @@ internal object CaptureDiagnostics {
                 val details = JSONObject().apply {
                     put("app", BuildConfig.VERSION_NAME)
                     put("mode", mode)
-                    put("source", if (jpeg == null) "video" else if (frameAgeMs != null) "buffer" else "still")
+                    put("source", source ?: if (jpeg == null) "video" else if (frameAgeMs != null) "buffer" else "still")
                     put("device", "${Build.MANUFACTURER} ${Build.MODEL} · Android ${Build.VERSION.SDK_INT}")
                     put("width", bounds.outWidth.coerceAtLeast(0))
                     put("height", bounds.outHeight.coerceAtLeast(0))
@@ -153,7 +174,7 @@ internal object CaptureDiagnostics {
 
         private fun upload(report: File, data: File, key: String): Int {
             val metadata = report.readBytes()
-            val video = JSONObject(metadata.toString(Charsets.UTF_8)).optString("source") == "video"
+            val video = JSONObject(metadata.toString(Charsets.UTF_8)).optString("source") in setOf("video", "finish")
             val connection = URL("$SITE/api/captures/${report.nameWithoutExtension}")
                 .openConnection() as HttpURLConnection
             try {

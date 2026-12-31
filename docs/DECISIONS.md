@@ -17,3 +17,9 @@
   contrast, noise taken off), compared at 3/4 of the first photo's size: at its full size the preview stream's own edge
   enhancement made steady stills measure softer. Simulated: steady stills 0.91 to 1.08, a 5-pixel smear 0.83. Keeping
   the smaller first photo is better than a blurred large one.
+- **2026-12-31** A camera still is no longer held to the instant photo's detail, only checked for smear: how crisp a
+  preview frame looks is the phone's own edge enhancement, and with a moderate amount (0.5) a steady still kept only 0.5
+  to 0.8 of it, so the 1600 x 1200 preview frame stayed. A smear is detail lost along the movement and kept across it,
+  so the still must keep about as much in each direction as at right angles to it (70%). Simulated: steady stills 0.78 to
+  1.0 whatever the preview's processing, a 24-pixel smear 0.04 to 0.46, a 9-pixel one 0.11 to 0.68. A smaller or
+  diagonal smear can pass; a finished photo still keeps 85% of the frame it was made from.

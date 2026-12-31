@@ -101,9 +101,9 @@ object PhotoProcessor {
      * it becomes the source instead of the published file, and [rotation] must be the still's rotation.
      * With no [edit], the still simply replaces the instant photo.
      *
-     * Nothing replaces the published photo unless it keeps that photo's detail (see [Bar]): a still smeared by hand
-     * shake is dropped, a merge that came out softer gives way to the source alone, then to the plain still, and if
-     * all of them are softer the published photo stays as it is.
+     * Nothing replaces the published photo unless it passes [Bar]: a still smeared by hand shake is dropped, a merge
+     * that came out softer than the frame it was made from gives way to that frame alone, then to the plain still,
+     * and if all of them fail the published photo stays as it is. [note] hears how the still was judged.
      */
     fun finish(
         context: Context,
@@ -113,14 +113,22 @@ object PhotoProcessor {
         location: Location?,
         extraFrames: List<File>,
         fullRes: File? = null,
-        instantRotation: Int = rotation
+        instantRotation: Int = rotation,
+        note: (String) -> Unit = {}
     ): Boolean {
         val original = context.contentResolver.openInputStream(uri)?.use { it.readBytes() } ?: return false
         val still = fullRes?.readBytes()
-        val bar = Bar.of(original, instantRotation)
+        // With a still, the published photo is the instant one: a frame of the preview stream.
+        val bar = Bar.of(original, instantRotation, preview = still != null)
+        val steady by lazy {
+            val judged = still?.let { bar.judge(it, rotation) } ?: return@lazy false
+            bar.passes(judged).also {
+                note(String.format(Locale.US, "still %s: detail kept %.2f, steadiness %.2f",
+                    if (it) "steady" else "smeared", judged.kept, judged.steadiness))
+            }
+        }
         if (edit == null || !edit.needed) {
-            return still != null && bar.passes(still, rotation) &&
-                replaceWithStill(context, uri, still, rotation, location, original)
+            return still != null && steady && replaceWithStill(context, uri, still, rotation, location, original)
         }
         val enhance = edit.enhance
         // Without an instant photo the published photo is the camera's first full-resolution still.
@@ -130,24 +138,30 @@ object PhotoProcessor {
             // Denoise: the sharpest full-resolution frames, sharpest first. The engine aligns the others to one of
             // them, and a smeared frame would soften the merge.
             enhance != null && enhance.kind == BurstEngine.Kind.DENOISE && extras.isNotEmpty() ->
-                sharpest(listOf(primary) + extras, rotation, bar, original)
+                sharpest(listOf(primary) + extras, rotation, bar, original).also {
+                    note("${it.size} of ${extras.size + 1} frames sharp enough to merge")
+                }
             // The still came out smeared (the phone moved): the sharp instant photo stays the source. HDR also needs
             // its normal exposure first, so it doesn't merge around a smeared one.
-            still != null && !bar.passes(still, rotation) -> emptyList()
+            still != null && !steady -> emptyList()
             // HDR: the normal exposure first, then the darker and brighter frames that didn't smear.
             extras.isNotEmpty() -> listOf(primary) + extras.filter { bar.passes(it, rotation) }
             else -> listOf(primary)
         }.ifEmpty { listOf(original) }
-        val turn = if (frames.first() === original) instantRotation else rotation
-        return save(context, uri, frames, turn, edit, location, original, bar)
+        val source = frames.first()
+        val turn = if (source === original) instantRotation else rotation
+        // The finished photo must keep the detail of the frame it is made from. A still is not held to the instant
+        // photo's detail: how crisp a preview frame looks is the phone's own processing (see [Sharpness.STEADY]).
+        val sourceBar = if (source === original || !bar.preview) bar else Bar.of(source, turn, preview = false)
+        return save(context, uri, frames, turn, edit, location, original, sourceBar)
     }
 
-    /** The frames, sharpest first, that keep the published photo's detail and nearly the sharpest frame's. */
+    /** The frames, sharpest first, that pass [bar] and keep nearly the sharpest frame's detail. */
     private fun sharpest(frames: List<ByteArray>, rotation: Int, bar: Bar, original: ByteArray): List<ByteArray> {
-        val scored = frames.map { it to if (it === original) 1f else bar.kept(it, rotation) }
-        val best = scored.maxOf { it.second }
-        return scored.filter { it.second >= Sharpness.KEEP && it.second >= best * Sharpness.KEEP }
-            .sortedByDescending { it.second }
+        val judged = frames.map { it to if (it === original) Bar.Judged.SAME else bar.judge(it, rotation) }
+        val best = judged.maxOf { it.second.kept }
+        return judged.filter { bar.passes(it.second) && it.second.kept >= best * Sharpness.KEEP }
+            .sortedByDescending { it.second.kept }
             .map { it.first }
     }
 
@@ -247,26 +261,45 @@ object PhotoProcessor {
     }
 
     /**
-     * The detail of the published photo: the bar that every version replacing it must clear, by keeping at least
-     * [Sharpness.KEEP] of it. Both are compared upright, scaled down the same way to [Sharpness.compareSize] of the
-     * published photo, so the full-resolution still's extra pixels neither help nor hurt; what counts is whether the
-     * picture is as crisp. When the published photo can't be read, nothing is checked.
+     * The detail of the published photo: the bar that every version replacing it must clear. Both are compared upright,
+     * scaled down the same way to [Sharpness.compareSize] of the published photo, so the full-resolution still's extra
+     * pixels neither help nor hurt; what counts is whether the picture is as crisp. A version must keep at least
+     * [Sharpness.KEEP] of the published photo's detail, except a camera still against an instant photo ([preview]):
+     * that is only checked for smear (see [Sharpness.STEADY]). When the published photo can't be read, nothing is
+     * checked.
      */
     private class Bar private constructor(
         private val rotation: Int,
         private val image: LumaImage?,
-        private val sharpness: Sharpness?
+        private val sharpness: Sharpness?,
+        /** The published photo is a frame of the preview stream, and the stills judged against it are the camera's. */
+        val preview: Boolean
     ) {
-        fun passes(jpeg: ByteArray, rotation: Int): Boolean = kept(jpeg, rotation) >= Sharpness.KEEP
+        /** How a picture compares with the published photo (see [Sharpness.detailKept] and [Sharpness.steadiness]). */
+        class Judged(val kept: Float, val steadiness: Float) {
+            companion object {
+                val SAME = Judged(1f, 1f)
+                val UNREADABLE = Judged(0f, 0f)
+            }
+        }
 
+        /** True when the camera still [jpeg], turned upright by [rotation], may replace the published photo. */
+        fun passes(jpeg: ByteArray, rotation: Int): Boolean = passes(judge(jpeg, rotation))
+
+        fun passes(judged: Judged): Boolean = Sharpness.replaces(judged.kept, judged.steadiness, preview)
+
+        /**
+         * True when [bitmap], finished by the app from a frame of the same kind as the published photo and turned
+         * upright by [rotation], keeps the published photo's detail.
+         */
         fun passes(bitmap: Bitmap, rotation: Int): Boolean = kept(bitmap, rotation) >= Sharpness.KEEP
 
-        /** Share of the published photo's detail that [jpeg], turned upright by [rotation], keeps. */
-        fun kept(jpeg: ByteArray, rotation: Int): Float {
-            if (image == null) return 1f
+        /** How [jpeg], turned upright by [rotation], compares with the published photo. */
+        fun judge(jpeg: ByteArray, rotation: Int): Judged {
+            if (image == null) return Judged.SAME
             val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
             BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size, bounds)
-            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return 0f
+            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return Judged.UNREADABLE
             val decoded = try {
                 BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size, BitmapFactory.Options().apply {
                     // The decoder halves the size cleanly; the rest is averaged down in [LumaImage.fitted].
@@ -275,11 +308,11 @@ object PhotoProcessor {
                 })
             } catch (_: OutOfMemoryError) {
                 null
-            } ?: return 0f
+            } ?: return Judged.UNREADABLE
             return try {
                 compare(lumaOf(decoded, 1), rotation)
             } catch (_: OutOfMemoryError) {
-                0f
+                Judged.UNREADABLE
             } finally {
                 decoded.recycle()
             }
@@ -289,30 +322,31 @@ object PhotoProcessor {
         fun kept(bitmap: Bitmap, rotation: Int): Float {
             if (image == null) return 1f
             return try {
-                compare(lumaOf(bitmap, sampleFor(bitmap.width, bitmap.height, image.width, image.height)), rotation)
+                compare(lumaOf(bitmap, sampleFor(bitmap.width, bitmap.height, image.width, image.height)), rotation).kept
             } catch (_: OutOfMemoryError) {
                 0f
             }
         }
 
-        private fun compare(camera: LumaImage, rotation: Int): Float {
-            val image = image ?: return 1f
-            val reference = sharpness ?: return 1f
+        private fun compare(camera: LumaImage, rotation: Int): Judged {
+            val image = image ?: return Judged.SAME
+            val reference = sharpness ?: return Judged.SAME
             // Normally both turn upright by their own rotation. If the phone turned past 45 degrees between the two,
             // the still's pixels still face the way the instant photo's do.
             val turn = when (image.landscape) {
                 landscapeAfter(camera, rotation) -> rotation
                 landscapeAfter(camera, this.rotation) -> this.rotation
-                else -> return 0f
+                else -> return Judged.UNREADABLE
             }
             val upright = camera.rotated(turn)
             val (w, h) = upright.fitSize(image.width, image.height)
             val bar = if (w == image.width && h == image.height) reference else Sharpness.measure(image.fitted(w, h))
-            return Sharpness.measure(upright.fitted(w, h)).detailKept(bar)
+            val measured = Sharpness.measure(upright.fitted(w, h))
+            return Judged(measured.detailKept(bar), measured.steadiness(bar))
         }
 
         companion object {
-            fun of(jpeg: ByteArray, rotation: Int): Bar = try {
+            fun of(jpeg: ByteArray, rotation: Int, preview: Boolean): Bar = try {
                 val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
                 BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size, bounds)
                 val turned = rotation % 180 != 0
@@ -325,7 +359,7 @@ object PhotoProcessor {
                     inPreferredConfig = Bitmap.Config.ARGB_8888
                 })
                 if (decoded == null) {
-                    Bar(rotation, null, null)
+                    Bar(rotation, null, null, preview)
                 } else {
                     val image = try {
                         val upright = lumaOf(decoded, 1).rotated(rotation)
@@ -334,12 +368,12 @@ object PhotoProcessor {
                     } finally {
                         decoded.recycle()
                     }
-                    Bar(rotation, image, Sharpness.measure(image))
+                    Bar(rotation, image, Sharpness.measure(image), preview)
                 }
             } catch (_: OutOfMemoryError) {
-                Bar(rotation, null, null)
+                Bar(rotation, null, null, preview)
             } catch (_: Exception) {
-                Bar(rotation, null, null)
+                Bar(rotation, null, null, preview)
             }
 
             private fun landscapeAfter(image: LumaImage, degrees: Int): Boolean =
