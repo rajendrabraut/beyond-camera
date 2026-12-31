@@ -26,9 +26,6 @@ concurrency:
   group: android-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
-env:
-  CI_GRADLE_JVMARGS: -Xmx6g -XX:+UseParallelGC -Dfile.encoding=UTF-8
-
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -118,9 +115,8 @@ jobs:
 
       # Unit tests and lint run in the checks job, in parallel with this one.
       # --build-cache reuses task outputs saved by main-branch builds (pull requests only read them).
-      # R8 is the longest step; the runner has 16 GB, so Gradle gets more heap than gradle.properties' 2 GB.
       - name: Build Beyond Camera
-        run: ./gradlew :app:assembleDebug :app:assembleRelease :app:bundleRelease --no-daemon --stacktrace --build-cache "-Dorg.gradle.jvmargs=$CI_GRADLE_JVMARGS"
+        run: ./gradlew :app:assembleDebug :app:assembleRelease :app:bundleRelease --no-daemon --stacktrace --build-cache
 
       - name: Remove signing files
         if: always()
@@ -219,7 +215,7 @@ jobs:
           cargo run --locked --profile quick --example measure
 
       - name: Unit tests and lint
-        run: ./gradlew :app:testDebugUnitTest :app:lintRelease --no-daemon --stacktrace --build-cache "-Dorg.gradle.jvmargs=$CI_GRADLE_JVMARGS"
+        run: ./gradlew :app:testDebugUnitTest :app:lintRelease --no-daemon --stacktrace --build-cache
 
   desktop:
     uses: ./.github/workflows/desktop.yml
