@@ -126,11 +126,11 @@ android {
 }
 
 dependencies {
-    debugImplementation("androidx.work:work-runtime:2.10.1")
+    debugImplementation("androidx.work:work-runtime:2.12.0")
     testImplementation("junit:junit:4.13.2")
     val cameraxVersion = "1.6.2"
 
-    implementation("androidx.core:core-ktx:1.15.0")
+    implementation("androidx.core:core-ktx:1.20.0")
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.7")
     implementation("androidx.lifecycle:lifecycle-runtime-compose:2.8.7")
     implementation("androidx.activity:activity-compose:1.9.3")
@@ -150,7 +150,7 @@ dependencies {
     implementation("androidx.exifinterface:exifinterface:1.3.7")
 
     // QR / barcode scanning and generation: pure Java, fully offline, no telemetry.
-    implementation("com.google.zxing:core:3.5.3")
+    implementation("com.google.zxing:core:3.6.0")
     // On-device person segmentation for Portrait (model bundled; network access is stripped in the manifest).
     implementation("com.google.mlkit:segmentation-selfie:16.0.0-beta6")
 
