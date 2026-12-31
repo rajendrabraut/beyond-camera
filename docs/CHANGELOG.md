@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.5.1.0
+
+- Android: the full-size photo now replaces the quick first photo. Before, it was checked against the phone's own preview
+  picture, which phones sharpen or smooth their own way, so steady photos often failed and the gallery kept a
+  1600 x 1200 preview picture in Photo, Portrait and HDR. A photo blurred by the phone moving is still kept out.
+- Android: photos of moving people no longer get squares of another object's colour; frames are now compared on all
+  three colours before they are combined.
+- Android: finished photos are no longer softer than the picture they were made from (grain removal kept 41% of fine
+  texture before; merges took smeared frames; HDR flattened mid-tone texture), and Portrait keeps full size up to 17 MP.
+- Android: photos are saved upright in their pixels, so they no longer turn sideways when shared.
+- Android diagnostics build: each photo logs whether the full-size photo replaced the quick one, and why not.
+
 ## 1.5.0.0
 
 - Android HDR: each frame's own tone curve is measured from the frames, so a phone's JPEG merges without bands where one

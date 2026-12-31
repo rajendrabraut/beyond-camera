@@ -278,19 +278,20 @@ object PhotoProcessor {
     ) {
         /**
          * How a picture compares with the published photo (see [Sharpness.detailKept], [Sharpness.steadiness] and
-         * [Sharpness.edgeSpread]; NaN where they can't judge).
+         * [Sharpness.edgeSpread]; NaN where they can't judge), and whether it may replace it ([Sharpness.replaces],
+         * which with heavy grain also judges both at half size).
          */
-        class Judged(val kept: Float, val steadiness: Float, val spread: Float) {
+        class Judged(val kept: Float, val steadiness: Float, val spread: Float, val passes: Boolean) {
             companion object {
-                val SAME = Judged(1f, 1f, Float.NaN)
-                val UNREADABLE = Judged(0f, 0f, Float.NaN)
+                val SAME = Judged(1f, 1f, Float.NaN, true)
+                val UNREADABLE = Judged(0f, 0f, Float.NaN, false)
             }
         }
 
         /** True when the camera still [jpeg], turned upright by [rotation], may replace the published photo. */
         fun passes(jpeg: ByteArray, rotation: Int): Boolean = passes(judge(jpeg, rotation))
 
-        fun passes(judged: Judged): Boolean = Sharpness.replaces(judged.kept, judged.steadiness, judged.spread, preview)
+        fun passes(judged: Judged): Boolean = judged.passes
 
         /**
          * True when [bitmap], finished by the app from a frame of the same kind as the published photo and turned
@@ -342,11 +343,10 @@ object PhotoProcessor {
                 landscapeAfter(camera, this.rotation) -> this.rotation
                 else -> return Judged.UNREADABLE
             }
-            val upright = camera.rotated(turn)
-            val (w, h) = upright.fitSize(image.width, image.height)
-            val bar = if (w == image.width && h == image.height) reference else Sharpness.measure(image.fitted(w, h))
-            val measured = Sharpness.measure(upright.fitted(w, h))
-            return Judged(measured.detailKept(bar), measured.steadiness(bar), measured.edgeSpread(bar))
+            // Only the part of the scene both show is compared (a 16:9 still shows less than a 4:3 preview frame).
+            val (measured, bar) = Sharpness.compared(camera.rotated(turn), image, reference)
+            return Judged(measured.detailKept(bar), measured.steadiness(bar), measured.edgeSpread(bar),
+                measured.replaces(bar, preview))
         }
 
         companion object {

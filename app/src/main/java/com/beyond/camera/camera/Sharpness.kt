@@ -11,6 +11,11 @@ internal class LumaImage(val pixels: ByteArray, val width: Int, val height: Int)
         require(width > 0 && height > 0 && pixels.size >= width * height)
     }
 
+    private companion object {
+        /** Width over height of a phone camera's sensor (landscape). */
+        const val SENSOR_WIDE = 4.0 / 3
+    }
+
     val landscape: Boolean get() = width >= height
 
     /** Turned clockwise by [degrees] (0, 90, 180 or 270), like Android's Matrix.postRotate. */
@@ -46,6 +51,15 @@ internal class LumaImage(val pixels: ByteArray, val width: Int, val height: Int)
      */
     fun fitted(width: Int, height: Int): LumaImage {
         val (cropW, cropH) = cropSize(width, height)
+        return fitted(width, height, cropW, cropH)
+    }
+
+    /**
+     * The middle [cropW] x [cropH] pixels of the picture scaled down to [width] x [height], like the other [fitted], for
+     * a crop whose shape is not quite that of the size (a whole number of pixels each).
+     */
+    fun fitted(width: Int, height: Int, cropW: Int, cropH: Int): LumaImage {
+        require(cropW <= this.width && cropH <= this.height) { "Crops inside the picture." }
         require(width in 1..cropW && height in 1..cropH) { "Only scales down." }
         val left = (this.width - cropW) / 2
         val top = (this.height - cropH) / 2
@@ -79,6 +93,24 @@ internal class LumaImage(val pixels: ByteArray, val width: Int, val height: Int)
             }
         }
         return LumaImage(out, width, height)
+    }
+
+    /**
+     * The size of the part of this picture that [other] also shows, when both are the middle of the same 4:3 sensor
+     * facing the same way: a picture wider than the sensor uses its whole width, a narrower one its whole height. Two
+     * pictures of the same shape share all of it.
+     */
+    fun sharedSize(other: LumaImage): Pair<Int, Int> {
+        val sensor = if (landscape) SENSOR_WIDE else 1 / SENSOR_WIDE
+        // Each picture's part of the sensor, the sensor being 1 wide and 1 / sensor high.
+        fun field(w: Int, h: Int): Pair<Double, Double> {
+            val aspect = w.toDouble() / h
+            return if (aspect >= sensor) 1.0 to 1 / aspect else aspect / sensor to 1 / sensor
+        }
+        val (fieldW, fieldH) = field(width, height)
+        val (otherW, otherH) = field(other.width, other.height)
+        return max(1, (width * min(fieldW, otherW) / fieldW).roundToInt()) to
+            max(1, (height * min(fieldH, otherH) / fieldH).roundToInt())
     }
 
     private fun cropSize(width: Int, height: Int): Pair<Int, Int> =
@@ -118,8 +150,56 @@ internal class Sharpness private constructor(
     /** Squared differences between pixels one apart (across and down) above the noise, per pixel, per cell. */
     private val near: FloatArray,
     /** The same between pixels two apart. */
-    private val far: FloatArray
+    private val far: FloatArray,
+    /**
+     * Twice the variance of the picture's grain, estimated from the typical squared difference between neighbours in
+     * the direction where it is least (texture adds to it, so it can be an overestimate).
+     */
+    private val grain: Float,
+    /** The brightness values measured, kept to measure [coarse] when needed. */
+    private val pixels: ByteArray
 ) {
+    /**
+     * Grain stronger than [measure] can take off (see [HEAVY_GRAIN]): such pictures are also compared at [coarse]. Averaging
+     * 2 x 2 pixels quarters the energy of grain, while that of texture stays or grows (a smooth blurred edge steepens
+     * at the smaller size), so it counts as grain only where [coarse] estimates less than half as much.
+     */
+    private val heavyGrain: Boolean by lazy {
+        grain > HEAVY_GRAIN && coarse.let { it != null && it.grain < grain / 2 }
+    }
+
+    /**
+     * The same picture at half the size (each pixel the average of 2 x 2), where grain is half as strong, or null when
+     * it would be too small to judge. Two pictures are also compared there when either has [heavyGrain]: grain that
+     * strong can't be told from texture (see [MAX_NOISE]), so a blurred but very grainy still would count as detailed.
+     */
+    private val coarse: Sharpness? by lazy {
+        if (width / 2 < MIN_COARSE_WIDTH || height / 2 < MIN_COARSE_WIDTH * ROWS / COLUMNS) null else {
+            val w = width / 2
+            val h = height / 2
+            val half = ByteArray(w * h) { i ->
+                val x = 2 * (i % w)
+                val y = 2 * (i / w)
+                val sum = (pixels[y * width + x].toInt() and 255) + (pixels[y * width + x + 1].toInt() and 255) +
+                    (pixels[(y + 1) * width + x].toInt() and 255) + (pixels[(y + 1) * width + x + 1].toInt() and 255)
+                ((sum + 2) / 4).toByte()
+            }
+            measure(half, w, h)
+        }
+    }
+
+    /**
+     * This picture and [reference] at half the size ([coarse]) when either has [heavyGrain], else null: such a pair must
+     * also pass there (see [replaces]).
+     */
+    fun halfSize(reference: Sharpness): Pair<Sharpness, Sharpness>? {
+        require(width == reference.width && height == reference.height) { "Compare pictures of the same size." }
+        if (!heavyGrain && !reference.heavyGrain) return null
+        val one = coarse ?: return null
+        val other = reference.coarse ?: return null
+        return one to other
+    }
+
     /**
      * Share of [reference]'s detail this picture keeps: 1 when equal, below 1 when softer, above 1 when sharper.
      * Cells where this picture is sharper count at most double, so a few of them can't hide a smear elsewhere.
@@ -229,14 +309,20 @@ internal class Sharpness private constructor(
      * down (stripes look alike however blurred). NaN ("can't judge") when too few cells qualify.
      */
     fun edgeSpread(reference: Sharpness): Float {
-        require(width == reference.width && height == reference.height) { "Compare pictures of the same size." }
+        // A noise-reduced preview frame softens its edges a little (about 3.0 to 3.4 where a steady still measures
+        // 2.4): where too few are crisp, edges a little softer pick the cells, still short of a smooth shading (4).
+        val spread = edgeSpread(reference, CRISP)
+        return if (spread.isNaN()) edgeSpread(reference, SOFTER) else spread
+    }
+
+    private fun edgeSpread(reference: Sharpness, crisp: Float): Float {
         var spread = 0.0
         var detail = 0.0
         var cells = 0
         for (i in contrast.indices) {
             if (clipped[i] || reference.clipped[i]) continue
             if (reference.contrast[i] < MIN_CONTRAST || contrast[i] < MIN_CONTRAST / 4) continue
-            if (reference.near[i] <= 0f || reference.far[i] > CRISP * reference.near[i]) continue
+            if (reference.near[i] <= 0f || reference.far[i] > crisp * reference.near[i]) continue
             val across = reference.directed[0][i]
             val down = reference.directed[1][i]
             if (min(across, down) <= BOTH_WAYS * max(across, down)) continue
@@ -250,10 +336,16 @@ internal class Sharpness private constructor(
     /**
      * True when a camera still measured as this may replace the photo measured as [reference]; see the other
      * [replaces]. When [reference] is a frame of the preview stream (true [preview]), how crisp it looks is the phone's
-     * own processing, so the still is judged by [steadiness], [FLOOR] and [edgeSpread]; otherwise by [KEEP].
+     * own processing, so the still is judged by [steadiness], [FLOOR] and [edgeSpread]; otherwise by [KEEP]. With heavy
+     * grain in either, the two must pass at full and at half size ([halfSize]); the edges' spread is then judged at half
+     * size only: at full size it is mostly the grain's (a steady still measured 3.0 to 3.1 with grain of 30 levels).
      */
-    fun replaces(reference: Sharpness, preview: Boolean): Boolean =
-        replaces(detailKept(reference), steadiness(reference), edgeSpread(reference), preview)
+    fun replaces(reference: Sharpness, preview: Boolean): Boolean {
+        val half = halfSize(reference)
+        val spread = if (half == null) edgeSpread(reference) else Float.NaN
+        return replaces(detailKept(reference), steadiness(reference), spread, preview) &&
+            (half == null || half.first.replaces(half.second, preview))
+    }
 
     companion object {
         /**
@@ -299,16 +391,22 @@ internal class Sharpness private constructor(
 
         /**
          * Against a frame of the preview stream a camera still's [edgeSpread] must be at most this. In the simulation
-         * of [FLOOR] a steady still measured 1.8 to 2.5, and 3.0 with its lens blurring by 2 pixels; blurred by 4
-         * pixels (out of focus) 3.2 to 4.0, by 6 pixels in a circle, trembling or out of focus 3.3 to 5.4.
+         * of [FLOOR] a steady still measured 1.8 to 2.5; blurred by 4 pixels (out of focus) 3.2 to 4.0, by 6 pixels in
+         * a circle, trembling or out of focus 3.3 to 5.4. Further scenes at 1600 x 1200 (a face on a plain background,
+         * a skyline under a flat sky, blinds, print; grain of 4 levels in the still and 2 in the preview, every preview
+         * processing): a steady still 1.8 to 2.54, while smears of 9 pixels and slight blurs (turned by 2 degrees, a
+         * circle of 5 pixels) that kept the balance measured 2.95 to 3.1. So 2.9, with 0.35 to spare for steady stills.
          */
-        const val SPREAD = 3.1f
+        const val SPREAD = 2.85f
 
         private const val DIRECTIONS = 4
         private const val PAIRS = DIRECTIONS / 2
 
         /** [edgeSpread] counts cells whose [reference] spreads at most this. */
         private const val CRISP = 3f
+
+        /** [edgeSpread] counts cells whose [reference] spreads at most this when too few spread at most [CRISP]. */
+        private const val SOFTER = 3.5f
 
         /** See [steadiness]. */
         private const val FAINT = 0.1
@@ -334,6 +432,32 @@ internal class Sharpness private constructor(
         }
 
         /**
+         * A camera still ([still]) and the published photo ([published]), both upright, cropped to the part of the
+         * scene both show and scaled to the same size, then measured: the still first. [measured] is [published]'s own
+         * measure, used when the whole of it is compared. A still of another shape than the published photo (16:9
+         * against a 4:3 preview frame) shows another part of the scene: its middle with the published photo's shape
+         * would be a closer view than the published photo, so a smear would be judged against a different picture.
+         */
+        fun compared(still: LumaImage, published: LumaImage, measured: Sharpness? = null): Pair<Sharpness, Sharpness> {
+            val (sharedWidth, sharedHeight) = published.sharedSize(still)
+            val (cropW, cropH) = still.sharedSize(published)
+            // The still's part is scaled straight to the published photo's (both scales exact, not rounded to one
+            // shape: fine lines a few pixels apart look different when scaled a little differently), or both to the
+            // still's when that has fewer pixels.
+            val scale = min(1.0, min(cropW.toDouble() / sharedWidth, cropH.toDouble() / sharedHeight))
+            val w = max(1, floor(sharedWidth * scale).toInt())
+            val h = max(1, floor(sharedHeight * scale).toInt())
+            val bar = if (measured != null && w == published.width && h == published.height) {
+                measured
+            } else if (w == sharedWidth && h == sharedHeight) {
+                measure(published.fitted(w, h, sharedWidth, sharedHeight))
+            } else {
+                measure(published.fitted(w, h))
+            }
+            return measure(still.fitted(w, h, cropW, cropH)) to bar
+        }
+
+        /**
          * Size at which a finished photo is compared with the photo it replaces: three quarters of the latter, at most
          * 1440 pixels on the long side. At the small photo's own size the camera's edge enhancement on its preview
          * stream makes it look crisper than any full-resolution photo scaled down to it (in the simulation above a
@@ -356,6 +480,15 @@ internal class Sharpness private constructor(
 
         // Noise energy is capped near that of strong grain (8 levels): beyond that the estimate is texture, not noise.
         private const val MAX_NOISE = 256f
+
+        /**
+         * Grain of more than 8 levels (twice its variance, the noise of one direction): beyond what [MAX_NOISE] takes
+         * off, so the pictures are compared at half the size, where it is half as strong (see [coarse]).
+         */
+        private const val HEAVY_GRAIN = 128f
+
+        /** [coarse] goes no smaller than this many pixels across: 8 per cell. */
+        private const val MIN_COARSE_WIDTH = 8 * COLUMNS
 
         // For pure noise the median of dx^2 + dy^2 is 2 ln 2 times 2 sigma^2, and the mean is 4 sigma^2.
         private const val NOISE_PER_MEDIAN = 1.4427f
@@ -398,8 +531,11 @@ internal class Sharpness private constructor(
                     histogram[min(g, 1023)]++
                     val cell = cellRow + cellX[x]
                     gradient[cell] += g.toDouble()
-                    val farX = (pixels[row + if (x + 2 < width) x + 2 else x - 2].toInt() and 255) - p
-                    val farY = (pixels[(if (y + 2 < height) row + 2 * width else row - 2 * width) + x].toInt() and 255) - p
+                    // Two pixels on, or back where the picture ends; in a picture under 3 pixels a side, the far edge.
+                    val farColumn = if (x + 2 < width) x + 2 else max(0, x - 2)
+                    val farRow = if (y + 2 < height) y + 2 else max(0, y - 2)
+                    val farX = (pixels[row + farColumn].toInt() and 255) - p
+                    val farY = (pixels[farRow * width + x].toInt() and 255) - p
                     farGradient[cell] += (farX * farX + farY * farY).toDouble()
                     val dd = (pixels[below + next].toInt() and 255) - p
                     val du = (pixels[above + next].toInt() and 255) - p
@@ -416,8 +552,8 @@ internal class Sharpness private constructor(
             val noise = min(MAX_NOISE, NOISE_PER_MEDIAN * median(histogram, width * height))
             // Noise is the same in every direction; texture can fill the median of some (blinds, print), so the least.
             // Capped at grain of about 11 levels, as a strongly edge-enhanced preview frame makes of grain of 6.
-            val directedNoise = min(MAX_NOISE,
-                NOISE_PER_MEDIAN_ONE * directedHistogram.minOf { median(it, width * height) })
+            val grain = NOISE_PER_MEDIAN_ONE * directedHistogram.minOf { median(it, width * height) }
+            val directedNoise = min(MAX_NOISE, grain)
             val directed = Array(DIRECTIONS) { d ->
                 FloatArray(cells) { i ->
                     if (count[i] == 0) 0f else max(0.0, directedGradient[d][i] / count[i] - directedNoise).toFloat()
@@ -444,7 +580,7 @@ internal class Sharpness private constructor(
             val far = FloatArray(cells) { i ->
                 if (count[i] == 0) 0f else max(0.0, farGradient[i] / count[i] - 2 * directedNoise).toFloat()
             }
-            return Sharpness(width, height, energy, contrast, clipped, directed, near, far)
+            return Sharpness(width, height, energy, contrast, clipped, directed, near, far, grain, pixels)
         }
 
         private fun addDirected(gradient: Array<DoubleArray>, histogram: Array<IntArray>, d: Int, cell: Int, g: Int) {

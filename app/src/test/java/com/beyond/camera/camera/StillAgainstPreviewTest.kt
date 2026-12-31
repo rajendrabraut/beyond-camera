@@ -2,10 +2,12 @@ package com.beyond.camera.camera
 
 import java.util.Random
 import kotlin.math.PI
+import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.pow
 import kotlin.math.roundToInt
 import kotlin.math.sin
 import org.junit.Assert.assertEquals
@@ -67,7 +69,7 @@ class StillAgainstPreviewTest {
 
     @Test
     fun aSteadyStillReplacesThePreviewFrameOfOtherScenes() {
-        for (scene in listOf(Scene.TEXT, Scene.BLINDS)) {
+        for (scene in listOf(Scene.TEXT, Scene.BLINDS, Scene.FACE)) {
             val still = still(scene = scene)
             for ((name, preview) in previews(scene)) {
                 assertTrue("$scene, $name: ${judged(still, preview)}", still.replaces(preview, preview = true))
@@ -125,6 +127,69 @@ class StillAgainstPreviewTest {
     }
 
     @Test
+    fun aBlurredStillOfAFaceStaysRejectedAgainstANoiseReducedPreview() {
+        // Little but the outline, eyes and mouth has crisp edges, and noise reduction softens them a little more.
+        val blurs = listOf<Pair<String, (ByteArray) -> ByteArray>>(
+            "out of focus by 6 pixels" to { averaged(it, disc(6)) },
+            "circle of 6 pixels" to { averaged(it, path(40) { t -> 6 * cos(t) to 6 * sin(t) }) },
+            "tremor of 6 pixels both ways" to { averaged(it, path(40) { t -> 6 * sin(t) to 6 * sin(2 * t + 0.7) }) },
+            "smeared by 30 pixels at 45 degrees" to { smeared(it, STILL_WIDTH, STILL_HEIGHT, 30, 45.0) }
+        )
+        for ((blur, apply) in blurs) {
+            val still = still(scene = Scene.FACE, blur = apply)
+            for ((name, preview) in previews(Scene.FACE)) {
+                assertFalse("$blur, $name: ${judged(still, preview)}", still.replaces(preview, preview = true))
+            }
+        }
+    }
+
+    @Test
+    fun withHeavyGrainABlurredStillStaysRejected() {
+        // Very low light: grain of 30 levels in the still, 12 in the preview frame, more than can be taken off.
+        val steady = still(scene = Scene.FACE, grain = 30.0)
+        val previews = previews(Scene.FACE, grain = 12.0)
+        for ((name, preview) in previews) {
+            assertTrue("steady, $name: ${judged(steady, preview)}", steady.replaces(preview, preview = true))
+        }
+        val blurs = listOf<Pair<String, (ByteArray) -> ByteArray>>(
+            "out of focus by 6 pixels" to { averaged(it, disc(6)) },
+            "smeared by 24 pixels down" to { smeared(it, STILL_WIDTH, STILL_HEIGHT, 24, 90.0) }
+        )
+        for ((blur, apply) in blurs) {
+            val still = still(scene = Scene.FACE, blur = apply, grain = 30.0)
+            for ((name, preview) in previews) {
+                assertFalse("$blur, $name: ${judged(still, preview)}", still.replaces(preview, preview = true))
+            }
+        }
+    }
+
+    @Test
+    fun aWiderStillIsComparedWhereBothShowTheScene() {
+        // A 16:9 still: the middle three quarters of the rows of the 4:3 scene the preview frame shows. Compared in its
+        // middle with the preview frame's shape, it was a closer view than the preview frame: a steady still failed
+        // and a smear of 9 pixels passed at most angles.
+        val rows = STILL_HEIGHT * 3 / 4
+        val top = (STILL_HEIGHT - rows) / 2
+        fun wide(smear: Int, degrees: Double): LumaImage {
+            val full = sharpen(render(smear, degrees, 0, 4.0, Scene.PLAIN_DISCS), STILL_WIDTH, STILL_HEIGHT, 0.3f)
+            return LumaImage(full.copyOfRange(top * STILL_WIDTH, (top + rows) * STILL_WIDTH), STILL_WIDTH, rows)
+        }
+        val previews = previewImages(Scene.PLAIN_DISCS)
+        val steady = wide(0, 0.0)
+        for ((name, image) in previews) {
+            val (still, bar) = Sharpness.compared(steady, image)
+            assertTrue("steady, $name: ${judged(still, bar)}", still.replaces(bar, preview = true))
+        }
+        for (degrees in 0 until 180 step 15) {
+            val smeared = wide(SMEAR_9, degrees.toDouble())
+            for ((name, image) in previews) {
+                val (still, bar) = Sharpness.compared(smeared, image)
+                assertFalse("$degrees degrees, $name: ${judged(still, bar)}", still.replaces(bar, preview = true))
+            }
+        }
+    }
+
+    @Test
     fun steadinessIsOneForTheSamePictureAndForAFlatOne() {
         val picture = still(0, 0.0)
         assertEquals(1f, picture.steadiness(picture), 1e-6f)
@@ -152,7 +217,11 @@ class StillAgainstPreviewTest {
     }
 
     /** The preview frame the way phones process it, with grain of [grain] levels, at the size it's compared at. */
-    private fun previews(scene: Scene = Scene.DISCS, grain: Double = 2.0): List<Pair<String, Sharpness>> {
+    private fun previews(scene: Scene = Scene.DISCS, grain: Double = 2.0): List<Pair<String, Sharpness>> =
+        previewImages(scene, grain).map { (name, image) -> name to Sharpness.measure(image) }
+
+    /** The pictures [previews] measures. */
+    private fun previewImages(scene: Scene = Scene.DISCS, grain: Double = 2.0): List<Pair<String, LumaImage>> {
         val small = LumaImage(render(0, 0.0, 0, 0.0, scene), STILL_WIDTH, STILL_HEIGHT).fitted(PREVIEW_WIDTH, PREVIEW_HEIGHT)
         val grainy = addNoise(small.pixels, grain, 3)
         return listOf(
@@ -161,7 +230,7 @@ class StillAgainstPreviewTest {
             "sharpened 1" to sharpen(grainy, PREVIEW_WIDTH, PREVIEW_HEIGHT, 1f),
             "sharpened 2" to sharpen(grainy, PREVIEW_WIDTH, PREVIEW_HEIGHT, 2f),
             "sharpened and noise reduced" to sharpen(denoise(grainy, PREVIEW_WIDTH, PREVIEW_HEIGHT), PREVIEW_WIDTH, PREVIEW_HEIGHT, 0.8f)
-        ).map { (name, pixels) -> name to Sharpness.measure(LumaImage(pixels, PREVIEW_WIDTH, PREVIEW_HEIGHT).fitted(W, H)) }
+        ).map { (name, pixels) -> name to LumaImage(pixels, PREVIEW_WIDTH, PREVIEW_HEIGHT).fitted(W, H) }
     }
 
     private enum class Scene {
@@ -172,7 +241,11 @@ class StillAgainstPreviewTest {
         /** Discs alone, with upright blinds over the left 60% of the frame. */
         BLINDS,
         /** Upright stripes only: detail across, none down. */
-        STRIPES
+        STRIPES,
+        /** A smoothly shaded face with hair, eyes and mouth on a plain background: few crisp edges. */
+        FACE,
+        /** Discs alone. */
+        PLAIN_DISCS
     }
 
     /**
@@ -194,6 +267,8 @@ class StillAgainstPreviewTest {
             Scene.DISCS -> discs(personMoved)
             Scene.BLINDS -> discs(personMoved, linesAndPerson = false).also { stripes(it, w * 6 / 10) }
             Scene.STRIPES -> IntArray(w * h).also { stripes(it, w) }
+            Scene.FACE -> face()
+            Scene.PLAIN_DISCS -> discs(personMoved, linesAndPerson = false)
             Scene.TEXT -> IntArray(w * h) { i ->
                 val x = i % w
                 val y = i / w
@@ -239,6 +314,29 @@ class StillAgainstPreviewTest {
                 image[y * w + x] = (110 + 50 * (x - px) / pr + stripes).roundToInt()
             }
         }
+        return image
+    }
+
+    private fun face(): IntArray {
+        val w = STILL_WIDTH
+        val h = STILL_HEIGHT
+        val image = IntArray(w * h) { i -> 90 + (i / w) * 20 / h }
+        val cx = w / 2.0
+        val cy = h / 2.0
+        val rx = h * 0.3
+        val ry = h * 0.4
+        for (y in 0 until h) for (x in 0 until w) {
+            val d = ((x - cx) / rx).pow(2) + ((y - cy) / ry).pow(2)
+            if (d < 1) image[y * w + x] = if (y < cy - ry * 0.6) 50 else (170 + 30 * (x - cx) / rx - 20 * d).roundToInt()
+        }
+        for (side in listOf(-1, 1)) {
+            val ex = cx + side * rx * 0.4
+            val ey = cy - ry * 0.15
+            for (y in 0 until h) for (x in 0 until w) {
+                if (hypot(x - ex, (y - ey) * 1.6) < rx * 0.15) image[y * w + x] = if (hypot(x - ex, y - ey) < rx * 0.06) 30 else 230
+            }
+        }
+        for (y in 0 until h) for (x in 0 until w) if (abs(y - (cy + ry * 0.45)) < 6 && abs(x - cx) < rx * 0.35) image[y * w + x] = 110
         return image
     }
 
@@ -351,5 +449,8 @@ class StillAgainstPreviewTest {
         // At the full still's size: the camera lowered during the still, and a smaller shake.
         const val LARGE_SMEAR = 12
         const val SMALL_SMEAR = 5
+
+        // The smear in a still of another shape: about 9 pixels on a 12 MP still.
+        const val SMEAR_9 = 9
     }
 }

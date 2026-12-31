@@ -31,4 +31,12 @@
   reduced and sharpened previews; grain of 4 and 12): steady stills balance 0.85 to 0.99 and edges 1.8 to 2.5 (3.0 with
   a soft lens); a 24-pixel smear balances 0.01 to 0.43; a 6-pixel circle, tremor or defocus has edges 3.3 to 5.4; a
   2-degree turn balances 0.04 to 0.35. A blur of 3 pixels can pass; a finished photo still keeps 85% of the frame it was
-  made from.
+  made from. Further simulated scenes (a face on a plain background, a skyline, grain of 30 in very low light, a 16:9
+  still against a 4:3 preview frame) let blurs through, so: where a noise-reduced preview has too few crisp edges
+  (a face), edges up to 3.5 pick the cells instead of none; the edges' limit is 2.85, not 3.1 (steady stills 1.8 to
+  2.54, smears of 9 pixels and slight even blurs 2.95 to 3.1; a soft lens blurring by 1.5 pixels now fails); with grain
+  beyond what is taken off (told from texture by halving the picture: grain's energy quarters, texture's doesn't) the
+  two must also pass at half size, where the edges are judged; and only the part of the scene both show is compared.
+  Blurs passing out of 410 per scene (5 previews each): face 63 to 0, skyline 11 to 2, blinds 17 to 0, print 1 to 1,
+  discs 0; with grain of 30, face 381 to 41 and blinds 88 to 37 (9-pixel smears and a 2-degree turn remain); 16:9, a
+  9-pixel smear at 9 of 12 angles to none. Every steady still that passed before still passes.
