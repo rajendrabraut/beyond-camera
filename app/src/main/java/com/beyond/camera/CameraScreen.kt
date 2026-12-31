@@ -183,8 +183,9 @@ private suspend fun takeStills(context: Context, engine: CameraEngine, count: In
         }
     } catch (e: CancellationException) {
         throw e
-    } catch (_: Exception) {
+    } catch (e: Exception) {
         // The first photo is saved separately; fewer extra frames still merge fine.
+        CaptureDiagnostics.photoFinished(context, null, "", "full-resolution still failed: ${e.javaClass.simpleName}: ${e.message}")
     }
 }
 
@@ -614,10 +615,14 @@ fun CameraScreen(
 
             stillsJob?.join()
             val fullRes = if (snapshot != null) stills.firstOrNull() else null
+            if (snapshot != null && !originalOnly && fullRes == null) {
+                CaptureDiagnostics.photoFinished(app, uri, captureMode,
+                    if (stillsJob == null) "no full-resolution still: $MAX_PENDING_STILLS still pending" else "no full-resolution still came")
+            }
             if (edit == null && fullRes == null) return true
             val extraFrames = stills.filter { it !== fullRes }.map { it.file }
             ProcessingQueue.submit(app, uri, fullRes?.rotation ?: frame.rotation, edit, location, extraFrames,
-                fullRes?.file, frame.rotation)
+                fullRes?.file, frame.rotation, captureMode)
             queued = true
             return true
         } catch (e: CancellationException) {

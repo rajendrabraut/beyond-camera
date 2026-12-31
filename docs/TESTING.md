@@ -40,6 +40,19 @@ smaller first version).
 21. Night, handheld: the finished photo is as sharp as the first one saved.
 22. Photo held upright, then shared to WhatsApp and to a Windows PC by cable: the finished photo stands upright in both, not on its side.
 
+Full-size photo replacing the first version, on a phone that sharpens its preview (Samsung Galaxy M33, POCO C3). Use
+the diagnostics build: logcat (tag CaptureDiagnostics) and the diagnostics site get a "finish" line per photo with how
+the still was judged and the photo's size afterwards.
+
+23. Photo, held steady, people walking by: the photo in the gallery has the full size (photo details: e.g. 4080 x 3060,
+    not 1600 x 1200) and the people are as crisp as in the phone's own camera. Diagnostics: "still steady", "replaced".
+24. The same in Portrait (with a person) and with HDR on (bright window; on the POCO C3, which has no maker HDR): full size, with the HDR look and the blurred
+    background. Diagnostics: "still steady", "replaced".
+25. Photo, lowering the phone fast right after the tap: the first version stays (diagnostics: "still smeared", "first
+    version kept"); it is not replaced by a smeared photo.
+26. Ten photos tapped as fast as possible: every one ends at full size, or the diagnostics say why not ("no
+    full-resolution still ..." or "full-resolution still failed ...").
+
 Desktop: `npm test` covers the engine. `npm run smoke` drives the real app with a simulated webcam; CI runs it on the
 installed Windows and Linux packages. Still to do with a real webcam: Photo, HDR with a bright window, each Pro control,
 a long time-lapse, Dual with two webcams, Night in a dark room, a video with sound,

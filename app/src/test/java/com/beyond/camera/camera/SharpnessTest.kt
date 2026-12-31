@@ -79,6 +79,31 @@ class SharpnessTest {
     }
 
     @Test
+    fun picturesOfAFewPixelsCanBeMeasured() {
+        // Two pixels a side is the least a picture can have; differences two pixels apart wrap back inside it.
+        for ((w, h) in listOf(2 to 2, 3 to 3, 4 to 3, 3 to 4, 4 to 4, 5 to 5, 100 to 3, 3 to 100)) {
+            val tiny = Sharpness.measure(ByteArray(w * h) { (it * 37).toByte() }, w, h)
+            assertEquals("$w x $h", 1f, tiny.detailKept(tiny), 0f)
+            assertTrue("$w x $h", tiny.replaces(tiny, preview = true))
+            assertTrue("$w x $h", tiny.replaces(tiny, preview = false))
+        }
+    }
+
+    @Test
+    fun picturesOfAnotherShapeShareTheMiddleOfTheSensor() {
+        // A 16:9 still shows the whole width of a 4:3 frame and the middle three quarters of its height.
+        val frame = LumaImage(ByteArray(800 * 600), 800, 600)
+        val wide = LumaImage(ByteArray(1600 * 900), 1600, 900)
+        assertEquals(800 to 450, frame.sharedSize(wide))
+        assertEquals(1600 to 900, wide.sharedSize(frame))
+        assertEquals(800 to 600, frame.sharedSize(LumaImage(ByteArray(400 * 300), 400, 300)))
+        // A square one shows the whole height and the middle three quarters of the width; upright, the same turned.
+        assertEquals(600 to 600, frame.sharedSize(LumaImage(ByteArray(900 * 900), 900, 900)))
+        assertEquals(600 to 600, frame.rotated(90).sharedSize(LumaImage(ByteArray(900 * 900), 900, 900)))
+        assertEquals(450 to 800, frame.rotated(90).sharedSize(wide.rotated(90)))
+    }
+
+    @Test
     fun comparesAtThreeQuartersAtMost1440() {
         assertEquals(1440 to 1080, Sharpness.compareSize(1920, 1440))
         assertEquals(960 to 720, Sharpness.compareSize(1280, 960))

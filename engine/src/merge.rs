@@ -525,8 +525,8 @@ impl Tile<'_> {
             for x in xs.clone() {
                 let k = (corner + (y * self.w + x) as i64) as usize * 4;
                 let q = &band.px[k..k + 4];
-                let g = self.base(x, y)[1];
-                let n = (trust * ghost[(g as usize) << 8 | g.abs_diff(q[1]) as usize] as u32) >> 8;
+                let p = self.base(x, y);
+                let n = (trust * ghost[(p[1] as usize) << 8 | apart(p, [q[0], q[1], q[2]]) as usize] as u32) >> 8;
                 let s = &mut sums[y * TILE + x];
                 s[0] += q[0] as u32 * n;
                 s[1] += q[1] as u32 * n;
@@ -577,8 +577,8 @@ impl Tile<'_> {
                 let mut n = well_exposed(q) * headroom(q);
                 if !clipped(p) {
                     // Trust this frame only where it shows the same scene as the reference.
-                    let g = p[1];
-                    n *= ghost[(g as usize) << 8 | g.abs_diff(lut[q[1] as usize]) as usize] as f32 / 256.0 * trust as f32 / 256.0;
+                    let d = apart(p, [lut[q[0] as usize], lut[q[1] as usize], lut[q[2] as usize]]);
+                    n *= ghost[(p[1] as usize) << 8 | d as usize] as f32 / 256.0 * trust as f32 / 256.0;
                 }
                 let s = &mut light[y * TILE + x];
                 (0..3).for_each(|c| s[c] += lin[q[c] as usize] * n);
@@ -586,6 +586,12 @@ impl Tile<'_> {
             }
         }
     }
+}
+
+/// How different two pixels are, for the ghost check: the largest difference of the three channels. Green alone lets
+/// a red or blue object pass for something dark of the same green, and its colour is merged in, a tile at a time.
+fn apart(p: &[u8], q: [u8; 3]) -> u8 {
+    p[0].abs_diff(q[0]).max(p[1].abs_diff(q[1])).max(p[2].abs_diff(q[2]))
 }
 
 /// Sums of each of the `N` values `at(k)` (k = y * w + x) over each (2r+1) square, edges repeated. Whole numbers, so

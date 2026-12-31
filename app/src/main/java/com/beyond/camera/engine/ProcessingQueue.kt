@@ -5,6 +5,7 @@ import android.location.Location
 import android.net.Uri
 import androidx.compose.runtime.mutableStateMapOf
 import com.beyond.camera.camera.PhotoProcessor
+import com.beyond.camera.diagnostics.CaptureDiagnostics
 import java.io.File
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -55,23 +56,35 @@ object ProcessingQueue {
         location: Location?,
         extraFrames: List<File>,
         fullRes: File? = null,
-        instantRotation: Int = rotation
+        instantRotation: Int = rotation,
+        mode: String = ""
     ) {
         val id = uri.lastPathSegment
         if (id != null) scope.launch(Dispatchers.Main) { pending[id] = true }
         jobs.trySend {
+            val notes = ArrayList<String>()
+            if (fullRes == null) notes.add("no full-resolution still")
+            var failure: Throwable? = null
             val replaced = try {
-                PhotoProcessor.finish(context, uri, rotation, edit, location, extraFrames, fullRes, instantRotation)
-            } catch (_: Exception) {
+                PhotoProcessor.finish(context, uri, rotation, edit, location, extraFrames, fullRes, instantRotation) {
+                    notes.add(it)
+                }
+            } catch (e: Exception) {
+                failure = e
                 false
-            } catch (_: OutOfMemoryError) {
+            } catch (e: OutOfMemoryError) {
+                failure = e
                 false
-            } catch (_: LinkageError) {
+            } catch (e: LinkageError) {
+                failure = e
                 false // the Rust engine doesn't load on this phone: the photo stays as the camera made it
             } finally {
                 extraFrames.forEach { it.delete() }
                 fullRes?.delete()
             }
+            notes.add(failure?.let { "not finished: ${it.javaClass.simpleName}" }
+                ?: if (replaced) "replaced" else "first version kept")
+            CaptureDiagnostics.photoFinished(context, uri, mode, notes.joinToString("; "))
             if (id != null) {
                 withContext(Dispatchers.Main) {
                     if (replaced) revisions[id] = revision(uri) + 1
