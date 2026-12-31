@@ -377,3 +377,60 @@ fn hdr_of_a_handheld_burst_is_as_sharp_as_its_normal_frame_and_cleaner() {
     assert!(sharp, "detail: merged {merged}, normal frame finished {single}, as captured {captured}");
     assert!(grain < grain_single, "grain: merged {grain}, normal frame finished {grain_single}");
 }
+
+/// Like [paint], in colour: `scene` gives red, green and blue, and each channel has grain of its own.
+fn paint_rgb(seed: u64, noise: f32, scene: impl Fn(f32, f32) -> [f32; 3]) -> Vec<u8> {
+    let mut s = seed;
+    let mut next = || {
+        s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (s >> 40) as f32 / (1u64 << 24) as f32
+    };
+    (0..W * H)
+        .flat_map(|k| {
+            let c = scene((k % W) as f32, (k / W) as f32);
+            let mut grain = || (-2.0 * (next() + 1e-9).ln()).sqrt() * (6.2831853 * next()).cos() * noise;
+            [(c[0] + grain()).round() as u8, (c[1] + grain()).round() as u8, (c[2] + grain()).round() as u8, 255]
+        })
+        .collect()
+}
+
+/// Mean red minus green and blue minus green in a box.
+fn tint(px: &[u8], (x0, y0, x1, y1): (usize, usize, usize, usize)) -> (f32, f32) {
+    let (mut rg, mut bg, mut n) = (0.0, 0.0, 0.0);
+    for k in (y0..y1).flat_map(|y| (x0..x1).map(move |x| (y * W + x) * 4)) {
+        rg += px[k] as f32 - px[k + 1] as f32;
+        bg += px[k + 2] as f32 - px[k + 1] as f32;
+        n += 1.0;
+    }
+    (rg / n, bg / n)
+}
+
+#[test]
+fn a_moving_coloured_shirt_leaves_no_squares_of_its_colour() {
+    // Dark hair, and a red or blue square of plaid shirt about as green and as bright as the hair, somewhere else in
+    // each frame.
+    const AT: [usize; 5] = [16, 80, 144, 208, 272];
+    const SHIRT: [[f32; 3]; 2] = [[130.0, 42.0, 20.0], [30.0, 56.0, 160.0]];
+    let frame = |i: usize| {
+        paint_rgb(i as u64 + 1, 4.0, move |x, y| {
+            let on = x >= AT[i] as f32 && x < AT[i] as f32 + 32.0 && (64.0..112.0).contains(&y);
+            if on { SHIRT[i % 2] } else { [60.0; 3] }
+        })
+    };
+    let burst: Vec<_> = (0..AT.len()).map(frame).collect();
+    for hdr in [false, true] {
+        let r = reference(&burst, hdr);
+        let out = merge(&burst, &PLAIN, hdr, false).2;
+        for (i, &x) in AT.iter().enumerate() {
+            let (rg, bg) = tint(&out, (x + 6, 70, x + 26, 106));
+            let (want_rg, want_bg) = tint(&burst[r], (x + 6, 70, x + 26, 106));
+            assert!((rg - want_rg).abs() < 8.0 && (bg - want_bg).abs() < 8.0,
+                "hdr {hdr}, reference {r}, square {i}: red-green {rg} (reference {want_rg}), blue-green {bg} (reference {want_bg})");
+        }
+        // The hair that stayed still still loses its grain.
+        let still = (16, 140, 304, 200);
+        let single = process(W, H, &[&burst[r]], &PLAIN, hdr, false).2;
+        let (grain, grain_single) = (stats(W, &out, still).1, stats(W, &single, still).1);
+        assert!(grain < 0.8 * grain_single, "hdr {hdr}: grain merged {grain}, single {grain_single}");
+    }
+}
