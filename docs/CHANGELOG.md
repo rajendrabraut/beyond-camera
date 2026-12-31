@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.5.0.0
 
 - Android HDR: each frame's own tone curve is measured from the frames, so a phone's JPEG merges without bands where one
   frame hands over to the next (a test ramp jumped up to 48 levels before, 1 now). Recovered highlights keep their
