@@ -156,6 +156,9 @@ impl Burst {
         let base = bands[self.reference];
         self.noise = noise::measure(base.image(w), None);
         if self.hdr {
+            // The merge is no grainier than the normal frame at the same brightness. Measured on the merge alone, fine
+            // regular texture in recovered highlights (railings, blinds, window frames) reads as grain and is smoothed.
+            self.temporal = Some(self.noise);
             return;
         }
         let other = (0..bands.len()).find(|&i| i != self.reference && self.motions[i].is_some());
@@ -174,7 +177,7 @@ impl Burst {
         let ghost = self.ghost_table();
         let luts: Vec<[u8; 256]> = self.response.iter().map(to_reference).collect();
         // Headroom above the brightest light a frame can show, so recovered highlights keep their texture below white.
-        let white = 1.5 * self.response.iter().fold(1f32, |a, r| a.max(r[CLIPPED as usize]));
+        let white = 1.3 * self.response.iter().fold(1f32, |a, r| a.max(r[CLIPPED as usize]));
         let norm = 1.18 / (1.0 + 0.18 / (white * white));
         let floors: Vec<f32> = self.response.iter().map(|r| r[CLIPPED as usize]).collect();
         par::chunks(out, w * TILE * 4, |strip, out| {
