@@ -1,5 +1,6 @@
 //! Aligns the frames of a burst and merges them, leaving out whatever moved.
 
+use crate::finish;
 use crate::noise::{self, Noise};
 use crate::{Rgba, from_lin, luma, par, to_lin};
 
@@ -10,6 +11,19 @@ const TILE_Q: usize = 8;
 const REFINE: i32 = 2;
 /// Smaller gains are noise, not a better match.
 const CLEARLY_BETTER: f32 = 0.97;
+/// Share of the reference's fine variation (texture and grain) below which a frame of the same exposure counts as
+/// smeared.
+const SMEARED: f32 = 0.65;
+/// Every 8-bit value as itself: the reference's own values.
+const IDENTITY: [u8; 256] = {
+    let mut t = [0u8; 256];
+    let mut i = 0;
+    while i < 256 {
+        t[i] = i as u8;
+        i += 1;
+    }
+    t
+};
 /// Near white, a pixel no longer says how bright the scene was.
 const CLIPPED: u8 = 250;
 
@@ -176,9 +190,7 @@ impl Burst {
         let w = self.w;
         let ghost = self.ghost_table();
         let luts: Vec<[u8; 256]> = self.response.iter().map(to_reference).collect();
-        // Headroom above the brightest light a frame can show, so recovered highlights keep their texture below white.
-        let white = 1.3 * self.response.iter().fold(1f32, |a, r| a.max(r[CLIPPED as usize]));
-        let norm = 1.18 / (1.0 + 0.18 / (white * white));
+        let (white, norm) = self.curve();
         let floors: Vec<f32> = self.response.iter().map(|r| r[CLIPPED as usize]).collect();
         par::chunks(out, w * TILE * 4, |strip, out| {
             let y0 = y0 + strip * TILE;
@@ -194,13 +206,33 @@ impl Burst {
                 let cols = TILE.min(w - x0);
                 let tile = Tile { w, x0, cols, y0, rows, base };
                 if self.hdr { tile.start_hdr(&mut light, &mut floor, floors[self.reference]) } else { tile.start(&mut sums) }
+                let sigma = tile.noise(&self.noise);
+                let crisp = tile.texture(None, 0, 0, &IDENTITY);
+                // In HDR, how clearly the reference shows texture here: frames of other exposures have other grain, so
+                // in plain tiles their fine variation says nothing about sharpness.
+                let textured = ((crisp / (2.0 * sigma * sigma + 1.0) - 1.1) / 0.4).clamp(0.0, 1.0);
                 for (i, band) in bands.iter().enumerate() {
                     let Some(m) = &self.motions[i] else { continue };
                     let d = m.d[(y0 / TILE).min(m.ty - 1) * m.tx + (x0 / TILE).min(m.tx - 1)];
                     let (dx, dy, error) = tile.refine(band, d.0 * 4, d.1 * 4, &luts[i]);
-                    let sigma = tile.noise(&self.noise);
                     let (lo, hi) = (1.8 * sigma + 3.0, 4.5 * sigma + 10.0);
-                    let trust = (256.0 * (hi - error) / (hi - lo)).clamp(0.0, 256.0) as u32;
+                    let mut trust = (256.0 * (hi - error) / (hi - lo)).clamp(0.0, 256.0);
+                    if trust > 0.0 {
+                        // A frame smeared by hand shake or a longer exposure shows the same texture with less
+                        // contrast; averaged in, it softens the merge. It counts less the less of the reference's fine
+                        // variation it shows (the per-frame sharpness weighting of lucky imaging, Fried 1978, applied
+                        // per tile).
+                        let ratio = (tile.texture(Some(band), dx, dy, &luts[i]) + 1.0) / (crisp + 1.0);
+                        trust *= if self.hdr {
+                            1.0 - textured * (1.0 - ratio.min(1.0).powi(4))
+                        } else {
+                            // Frames of one exposure share their grain, so a plain tile reads about 1 and keeps its
+                            // trust, without relying on a measure of the grain; a frame that shows a quarter less fine
+                            // variation than the reference was smeared and counts very little.
+                            ((ratio - SMEARED) / (0.95 - SMEARED)).clamp(0.0, 1.0).powi(2)
+                        };
+                    }
+                    let trust = trust as u32;
                     if self.hdr {
                         let lut = (&luts[i], &self.response[i]);
                         tile.add_hdr(band, dx, dy, trust, &ghost, lut, floors[i], &mut light, &mut floor);
@@ -231,6 +263,142 @@ impl Burst {
                 }
             }
         });
+        let base = &bands[self.reference];
+        let from = (y0 - base.top) * w * 4;
+        self.keep_detail(&base.px[from..from + out.len()], out);
+    }
+
+    /// Gives the merge back the reference's own fine detail wherever that clearly stands above the grain.
+    ///
+    /// Frames are lined up to whole pixels, so a frame that was off by part of a pixel averages fine texture
+    /// (leaves, fabric, lettering) a little out of step, and the merge comes out softer than its sharpest frame.
+    /// Here the merge keeps its own coarse light and its calmer grain, and takes its fine detail from the reference
+    /// where that detail is well above the reference's grain: the guide-image detail transfer of Petschnigg et al.
+    /// (2004) and Eisemann and Durand (2004), used with the reference frame as guide. Plain areas keep the merge.
+    ///
+    /// HDR's highlight compression also flattens texture in the mid-tones by up to a quarter. There the merge's own
+    /// texture, split from its coarse light by an edge-following base, gets back the contrast the curve took: the
+    /// base/detail split of Durand and Dorsey (2002), where only the base is compressed. Blown-out parts of the
+    /// reference are left to the merge.
+    fn keep_detail(&self, reference: &[u8], out: &mut [u8]) {
+        /// Radius of the box whose mean is the coarse light; what is left is the fine detail.
+        const R: usize = 2;
+        /// Radius of HDR's base light: its highlight compression flattens texture at every size, not just the finest.
+        const WIDE: usize = 6;
+        const ROWS: usize = 64;
+        /// Local strength of the reference's detail, in units of its grain, where the transfer starts and where it is
+        /// complete. Grain alone reads about 1 here (a 5x5 window of the 5x5 high-pass); the test below keeps it out.
+        const FROM: f32 = 1.0;
+        const FULL: f32 = 1.6;
+        /// Share of the reference's fine variation that grain alone leaves in a merge of a few frames, at most, and the
+        /// share from which it is all detail.
+        const SAME: f32 = 0.3;
+        const ALL: f32 = 0.55;
+        let (w, rows) = (self.w, out.len() / (self.w * 4));
+        // Rows each strip reads above and below: two boxes in a row each way.
+        let margin = 2 * if self.hdr { WIDE } else { R };
+        if rows == 0 || w < 2 * WIDE + 1 {
+            return;
+        }
+        let (white, norm) = self.curve();
+        let gains: Vec<f32> = (0..256).map(|v| (1.0 / slope(to_lin(v as u8), white, norm)).min(1.35)).collect();
+        // The reference as the merge would show it: in HDR, through the merge's own highlight compression, so that
+        // edges and coarse light match and only the fine detail differs.
+        let tone: Vec<f32> = (0..256)
+            .map(|v| if self.hdr { encode(compress(to_lin(v as u8), white, norm)) } else { v as f32 })
+            .collect();
+        let shown: Vec<i32> = tone.iter().map(|v| v.round() as i32).collect();
+        // The reference's grain at each level of `shown`: the grain at the level it came from, times the curve's slope.
+        let grain: Vec<f32> = (0..256)
+            .map(|u| {
+                let v = (0..256).find(|&v| tone[v] >= u as f32).unwrap_or(255);
+                let (a, b) = (v.saturating_sub(1), (v + 1).min(255));
+                self.noise[v] * (tone[b] - tone[a]) / (b - a) as f32
+            })
+            .collect();
+        // The merge as it is before this step: strips change their own rows and read their neighbours'.
+        let merged: Vec<u8> = out.chunks_exact(4).map(|p| luma(p) as u8).collect();
+        let area = ((2 * R + 1) * (2 * R + 1)) as f32;
+        // `strength` below is area³ times the mean square of the reference's detail; where it is under this, at the
+        // level of the coarse light, there is no detail to transfer.
+        let faint: Vec<f32> = grain.iter().map(|s| (FROM * s.max(0.5)).powi(2) * area.powi(3)).collect();
+        par::chunks(out, w * ROWS * 4, |strip, out| {
+            let y0 = strip * ROWS;
+            let n = out.len() / (w * 4);
+            let total = n + 2 * margin;
+            // The rows this strip needs around it; the band's edges repeat, so bands meet without a seam.
+            let row = |j: usize| (y0 + j).saturating_sub(margin).min(rows - 1) * w;
+            let mut r = Vec::with_capacity(w * total);
+            let mut m = Vec::with_capacity(w * total);
+            for j in 0..total {
+                r.extend(reference[row(j) * 4..(row(j) + w) * 4].chunks_exact(4).map(|p| shown[luma(p) as usize]));
+                m.extend(merged[row(j)..row(j) + w].iter().map(|&v| v as i32));
+            }
+            // Sums over 5x5 squares: the coarse light of the reference and of the difference from the merge.
+            let [br, bd] = box_sums(w, total, R, |k| [r[k], r[k] - m[k]]);
+            // How strong the fine detail is around each pixel, in the reference and in the merge (whose coarse light
+            // is the reference's minus the difference's).
+            let a = area as i32;
+            let [strength, calm] =
+                box_sums(w, total, R, |k| [(r[k] * a - br[k]).pow(2), (m[k] * a - br[k] + bd[k]).pow(2)]);
+            let (wide, near_white) = if self.hdr {
+                let pixels = |j: usize| reference[row(j) * 4..(row(j) + w) * 4].chunks_exact(4);
+                let blown: Vec<i32> = (0..total).flat_map(|j| pixels(j).map(|p| clipped(p) as i32)).collect();
+                let [near_white] = box_sums(w, total, R + 2, |k| [blown[k]]);
+                (smooth_base(&m, w, total, WIDE), near_white)
+            } else {
+                (vec![], vec![])
+            };
+            for (k, p) in out.chunks_exact_mut(4).enumerate() {
+                let s = k + margin * w;
+                let level = (br[s] / area as i32).clamp(0, 255) as usize;
+                if !self.hdr && (strength[s] as f32 <= faint[level] || (calm[s] as f32) < SAME * strength[s] as f32) {
+                    continue;
+                }
+                // Detail counts once its local strength is clearly above the reference's grain there.
+                let sigma = grain[level].max(0.5);
+                let local = (strength[s] as f32 / area).sqrt() / area;
+                let keep = ((local / sigma - FROM) / (FULL - FROM)).clamp(0.0, 1.0);
+                // Detail is in every frame and survives the merge; grain differs from frame to frame and mostly
+                // averages out, even grain the camera smeared, which one frame can't tell from texture. Where the merge
+                // kept little of the reference's fine variation, that variation was grain.
+                let kept = calm[s] as f32 / strength[s].max(1) as f32;
+                let keep = keep.min(((kept - SAME) / (ALL - SAME)).clamp(0.0, 1.0));
+                if keep == 0.0 && !self.hdr {
+                    continue;
+                }
+                let (r, m, br) = (r[s] as f32, m[s] as f32, br[s] as f32 / area);
+                // Fine detail of the reference, and of the merge: each minus its own coarse light.
+                let (detail, own) = (r - br, m - br + bd[s] as f32 / area);
+                let (mut gain, mut flat, mut weight) = (1.0, 0.0, 1.0);
+                if self.hdr {
+                    // Fades out where a quarter of the square around is blown out.
+                    weight = (1.0 - 4.0 * near_white[s] as f32 / ((2 * R + 5) * (2 * R + 5)) as f32).clamp(0.0, 1.0);
+                    if weight == 0.0 {
+                        continue;
+                    }
+                    let (base, edge) = wide[s];
+                    gain = gains[(base + 0.5).clamp(0.0, 255.0) as usize];
+                    // Gives texture back the contrast the compression took. Near big edges the base follows them and
+                    // the gain fades, so they get no halo.
+                    flat = (gain - 1.0) * (m - base) * (1.0 - edge * edge);
+                }
+                // The reference's detail in place of the merge's, with the same contrast given back.
+                let delta = (weight * (flat + gain * keep * (detail - own))).round() as i32;
+                if delta != 0 {
+                    for c in &mut p[..3] {
+                        *c = (*c as i32 + delta).clamp(0, 255) as u8;
+                    }
+                }
+            }
+        });
+    }
+
+    /// The HDR merge's brightest light and the factor that keeps mid-grey in place.
+    fn curve(&self) -> (f32, f32) {
+        // Headroom above the brightest light a frame can show, so recovered highlights keep their texture below white.
+        let white = 1.3 * self.response.iter().fold(1f32, |a, r| a.max(r[CLIPPED as usize]));
+        (white, 1.18 / (1.0 + 0.18 / (white * white)))
     }
 
     /// 256 = same pixel, 0 = something moved. Two shots of a dark wall differ by more than two shots of a bright
@@ -295,6 +463,29 @@ impl Tile<'_> {
             }
         }
         if n < 32 { f32::MAX } else { sum as f32 / n as f32 }
+    }
+
+    /// Mean squared difference between neighbouring pixels: how much fine texture (and grain) the tile shows, in
+    /// the reference (`band` None) or in a frame shifted by (dx, dy), in the reference's values.
+    fn texture(&self, band: Option<&Band>, dx: i32, dy: i32, lut: &[u8; 256]) -> f32 {
+        let (xs, ys, corner) = match band {
+            Some(band) => self.overlap(band, dx, dy),
+            None => (0..self.cols, 0..self.rows, 0),
+        };
+        let at = |x: usize, y: usize| match band {
+            Some(band) => lut[band.px[(corner + (y * self.w + x) as i64) as usize * 4 + 1] as usize] as i32,
+            None => self.base(x, y)[1] as i32,
+        };
+        let (mut sum, mut n) = (0i64, 0i64);
+        for y in ys.clone().step_by(2).filter(|&y| y + 1 < ys.end) {
+            for x in xs.clone().step_by(2).filter(|&x| x + 1 < xs.end) {
+                let c = at(x, y);
+                let (a, b) = (at(x + 1, y) - c, at(x, y + 1) - c);
+                sum += (a * a + b * b) as i64;
+                n += 2;
+            }
+        }
+        if n == 0 { 0.0 } else { sum as f32 / n as f32 }
     }
 
     fn refine(&self, band: &Band, cx: i32, cy: i32, lut: &[u8; 256]) -> (i32, i32, f32) {
@@ -395,6 +586,89 @@ impl Tile<'_> {
             }
         }
     }
+}
+
+/// Sums of each of the `N` values `at(k)` (k = y * w + x) over each (2r+1) square, edges repeated. Whole numbers, so
+/// the running sums never drift; several at once, so each pixel is read once.
+fn box_sums<const N: usize>(w: usize, h: usize, r: usize, at: impl Fn(usize) -> [i32; N]) -> [Vec<i32>; N] {
+    let mut out: [Vec<i32>; N] = std::array::from_fn(|_| vec![0i32; w * h]);
+    // Across: each row, its ends repeated r times, summed with a running sum.
+    let mut padded: [Vec<i32>; N] = std::array::from_fn(|_| vec![0i32; w + 2 * r]);
+    for y in 0..h {
+        for x in 0..w + 2 * r {
+            let v = at(y * w + x.saturating_sub(r).min(w - 1));
+            padded.iter_mut().zip(v).for_each(|(plane, v)| plane[x] = v);
+        }
+        for i in 0..N {
+            let row = &padded[i];
+            let mut sum: i32 = row[..2 * r].iter().sum();
+            for ((o, enter), leave) in out[i][y * w..(y + 1) * w].iter_mut().zip(&row[2 * r..]).zip(row) {
+                sum += enter;
+                *o = sum;
+                sum -= leave;
+            }
+        }
+    }
+    // Down: the same over the row sums, a whole row at a time.
+    for plane in &mut out {
+        let across = std::mem::take(plane);
+        let mut sums = vec![0i32; w * h];
+        let row = |y: usize| &across[y * w..(y + 1) * w];
+        let mut sum = vec![0i32; w];
+        for k in 0..=2 * r {
+            sum.iter_mut().zip(row(k.saturating_sub(r).min(h - 1))).for_each(|(s, v)| *s += v);
+        }
+        for (y, dst) in sums.chunks_exact_mut(w).enumerate() {
+            dst.copy_from_slice(&sum);
+            let (enter, leave) = (row((y + r + 1).min(h - 1)), row(y.saturating_sub(r)));
+            sum.iter_mut().zip(enter.iter().zip(leave)).for_each(|(s, (e, l))| *s += e - l);
+        }
+        *plane = sums;
+    }
+    out
+}
+
+/// The coarse light of `m`: smooth over texture, but following edges much stronger than texture, so that what is
+/// left (`m` minus this) is texture without edges. With it, how much it follows `m` there (0 over texture, near 1 at
+/// a big edge). A self-guided filter (He, Sun and Tang 2010) with a fixed contrast limit, as in the edge-aware
+/// base/detail split for tone mapping of Durand and Dorsey (2002).
+fn smooth_base(m: &[i32], w: usize, h: usize, r: usize) -> Vec<(f32, f32)> {
+    /// Contrast, in 8-bit levels, above which a change counts as an edge rather than texture.
+    const EDGE: f32 = 24.0;
+    let area = ((2 * r + 1) * (2 * r + 1)) as f32;
+    let [sum, sum_sq] = box_sums(w, h, r, |k| [m[k], m[k] * m[k]]);
+    let mut a = vec![0f32; m.len()];
+    let mut b = vec![0f32; m.len()];
+    for k in 0..m.len() {
+        let mean = sum[k] as f32 / area;
+        let v = (sum_sq[k] as f32 / area - mean * mean).max(0.0);
+        a[k] = v / (v + EDGE * EDGE);
+        b[k] = mean * (1.0 - a[k]);
+    }
+    let (ma, mb) = (finish::blur(&a, w, h, r), finish::blur(&b, w, h, r));
+    m.iter().zip(ma.iter().zip(&mb)).map(|(&v, (&a, b))| (a * v as f32 + b, a)).collect()
+}
+
+/// The HDR merge's highlight compression: linear light in, linear light out. Mid-grey keeps its place.
+fn compress(l: f32, white: f32, norm: f32) -> f32 {
+    norm * l * (1.0 + l / (white * white)) / (1.0 + l)
+}
+
+/// Linear light to an 8-bit sRGB value, without rounding.
+fn encode(c: f32) -> f32 {
+    let c = c.clamp(0.0, 1.0);
+    255.0 * if c <= 0.0031308 { c * 12.92 } else { 1.055 * c.powf(1.0 / 2.4) - 0.055 }
+}
+
+/// How much the HDR merge's highlight compression flattens local contrast at output light `out` (1 = not at all): the
+/// slope of its curve on log axes, read where the curve gives `out`. Contrast in a picture is a ratio of light, so
+/// this is what fine detail keeps of its contrast there.
+fn slope(out: f32, white: f32, norm: f32) -> f32 {
+    // The curve is out = norm * l * (1 + l / white²) / (1 + l); solve for l.
+    let (a, b) = (norm / (white * white), norm - out);
+    let l = if a > 0.0 { (-b + (b * b + 4.0 * a * out).sqrt()) / (2.0 * a) } else { out / b.max(1e-3) };
+    let q = l / (white * white);
+    (1.0 + q / (1.0 + q) - l / (1.0 + l)).clamp(0.4, 1.0)
 }
 
 fn clipped(p: &[u8]) -> bool {
