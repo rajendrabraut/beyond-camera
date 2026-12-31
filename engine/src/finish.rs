@@ -3,8 +3,9 @@
 use crate::noise::{self, Noise};
 use crate::{Params, Rgba, from_lin, luma, par, to_lin};
 
-/// Grain below this is already clean and left alone.
-const CLEAN: f32 = 1.2;
+/// Grain below this is already clean and left alone. A merged burst often has less than a level of grain left, and it
+/// still gets the light cleanup that its noise calls for; the knee below keeps texture out of it.
+const CLEAN: f32 = 0.8;
 const ROWS: usize = 64;
 
 pub fn finish(w: usize, h: usize, px: &mut [u8], p: &Params, limit: Option<&Noise>) {
@@ -91,7 +92,9 @@ pub fn adapt(s: &Scene, p: &Params) -> Params {
     q.shadows += k * (0.25 * backlit + 0.15 * dim);
     q.highlights += k * (0.25 * backlit + 0.1 * (s.bright / 0.05).min(1.0));
     q.saturation += k * 0.05 * flat;
-    q.sharpen = q.sharpen * (1.0 - 0.6 * k * grainy) + k * 0.08 * flat * (1.0 - grainy);
+    // At most a quarter less: the sharpening ignores changes no larger than the grain anyway, and a bigger cut left
+    // grainy small-sensor photos visibly softer than the phone's own.
+    q.sharpen = q.sharpen * (1.0 - 0.25 * k * grainy) + k * 0.08 * flat * (1.0 - grainy);
     q.chroma += k * 0.2 * grainy;
     q.grain += k * 0.15 * grainy;
     q.shadows = q.shadows.clamp(0.0, 0.85);
@@ -113,7 +116,8 @@ fn luma_plane(w: usize, px: &[u8]) -> Vec<u8> {
     y
 }
 
-/// Self-guided filter (He, Sun and Tang) that smooths only where contrast is no larger than the noise.
+/// Self-guided filter (He, Sun and Tang) that smooths where contrast is no larger than the noise, and keeps more and
+/// more of it above that (see `knee`).
 pub fn remove_grain(w: usize, h: usize, px: &mut [u8], strength: f32, noise: &Noise) {
     const R: usize = 3;
     if strength <= 0.0 || noise.iter().all(|&s| s < CLEAN) {
@@ -141,8 +145,8 @@ pub fn remove_grain(w: usize, h: usize, px: &mut [u8], strength: f32, noise: &No
             let m = mean[k];
             let v = (a[k] - m * m).max(0.0);
             let s = noise[(m as usize).min(255)];
-            let nv = if s < CLEAN { 0.0 } else { 1.6 * s * s };
-            a[k] = if nv == 0.0 { 1.0 } else if v <= nv { 0.0 } else { (v - nv) / v };
+            let nv = if s < CLEAN { 0.0 } else { s * s };
+            a[k] = if nv == 0.0 { 1.0 } else { knee(v / nv) };
             y2[k] = m * (1.0 - a[k]);
         }
         let ma = blur(&a, w, total, R);
@@ -154,6 +158,18 @@ pub fn remove_grain(w: usize, h: usize, px: &mut [u8], strength: f32, noise: &No
     });
 }
 
+/// How much of a window's own contrast the grain filter keeps, from its variance `x` in units of the grain's variance.
+///
+/// Nothing up to 1.2 (grain alone rarely shows more in a 7x7 window), then rising quickly: half at 1.8, three
+/// quarters at 3. Up to 1.5.0 a window was flattened up to 1.6 and kept only (x - 1.6) / x above it, so texture a
+/// little stronger than the grain (leaves, fabric, skin, print) was mostly smoothed away with it.
+fn knee(x: f32) -> f32 {
+    const START: f32 = 1.2;
+    const HALF: f32 = 0.6;
+    let d = x - START;
+    if d <= 0.0 { 0.0 } else { d / (d + HALF) }
+}
+
 fn add(p: &mut [u8], delta: i32) {
     for c in &mut p[..3] {
         *c = (*c as i32 + delta).clamp(0, 255) as u8;
@@ -161,7 +177,7 @@ fn add(p: &mut [u8], delta: i32) {
 }
 
 /// Mean over a (2r+1) square, edges repeated.
-fn blur(src: &[f32], w: usize, h: usize, r: usize) -> Vec<f32> {
+pub(crate) fn blur(src: &[f32], w: usize, h: usize, r: usize) -> Vec<f32> {
     let inv = 1.0 / (2 * r + 1) as f32;
     let mut tmp = vec![0f32; w * h];
     for (row, out) in src.chunks_exact(w).zip(tmp.chunks_exact_mut(w)) {
