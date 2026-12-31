@@ -38,6 +38,7 @@ smaller first version).
     (photo details in the gallery).
 20. Photo in a dim room (low-light badge): the finished photo is cleaner and as sharp.
 21. Night, handheld: the finished photo is as sharp as the first one saved.
+22. Photo held upright, then shared to WhatsApp and to a Windows PC by cable: the finished photo stands upright in both, not on its side.
 
 Desktop: `npm test` covers the engine. `npm run smoke` drives the real app with a simulated webcam; CI runs it on the
 installed Windows and Linux packages. Still to do with a real webcam: Photo, HDR with a bright window, each Pro control,

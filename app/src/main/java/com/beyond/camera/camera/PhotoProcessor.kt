@@ -195,7 +195,7 @@ object PhotoProcessor {
     ): Boolean {
         val source = frames.first()
         val enhance = edit.enhance
-        val upright = edit.portrait || edit.square || edit.stampAt != null
+        var upright = edit.portrait || edit.square || edit.stampAt != null
         var bitmap = when {
             edit.portrait -> decodeUpright(Frame(source, rotation), PORTRAIT_MAX_PIXELS)
             frames.size > 1 && enhance != null -> BurstEngine.process(frames, enhance)
@@ -219,7 +219,20 @@ object PhotoProcessor {
             } else {
                 // The engine returns the photo in its camera orientation; a plain decode is already upright.
                 if (bar != null && !bar.passes(bitmap, if (enhance != null) rotation else 0)) return false
-                if (upright && enhance != null) bitmap = rotate(bitmap, rotation) ?: return false
+                // Saved upright in its pixels, not only through the EXIF orientation tag: a photo sent through a chat
+                // app, turned into a PNG or opened by an app that ignores the tag otherwise shows up sideways. Very
+                // large photos keep the tag, because turning them needs a second full copy in memory; so does a photo
+                // whose turn ran out of memory, unless it must be upright (square crop, date stamp).
+                val small = bitmap.width.toLong() * bitmap.height <= PORTRAIT_MAX_PIXELS
+                if (enhance != null && rotation % 360 != 0 && (upright || small)) {
+                    val turned = rotate(bitmap, rotation)
+                    if (turned != null) {
+                        bitmap = turned
+                        upright = true
+                    } else if (upright) {
+                        return false
+                    }
+                }
             }
             bitmap = decorate(bitmap, edit.square, edit.stampAt)
             if (!FileOutputStream(output).use { bitmap.compress(Bitmap.CompressFormat.JPEG, edit.quality, it) }) {
