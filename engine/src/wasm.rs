@@ -26,7 +26,7 @@ unsafe extern "C" fn run(
 ) -> *const [usize; 3] {
     let all = unsafe { std::slice::from_raw_parts(at, w * h * 4 * count) };
     let frames: Vec<&[u8]> = all.chunks_exact(w * h * 4).collect();
-    let p = Params { shadows, highlights, chroma, sharpen, saturation, gain, grain };
+    let p = Params { shadows, highlights, chroma, sharpen, saturation, gain, grain, adapt: 0.0 };
     let (w, h, px) = process(w, h, &frames, &p, hdr, recover);
     static mut RESULT: [usize; 3] = [0; 3];
     let picture = Box::leak(px.into_boxed_slice()).as_mut_ptr() as usize;

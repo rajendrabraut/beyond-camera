@@ -235,10 +235,15 @@ private fun PhotoPage(item: MediaItem, active: Boolean, onTap: () -> Unit) {
     }
 
     val revision = ProcessingQueue.revision(item.uri)
+    val enhancing = ProcessingQueue.isPending(item.uri)
     val request = remember(item.uri, fullRes, revision) {
         ImageRequest.Builder(context)
             .data(item.uri)
             .memoryCacheKey("${item.uri}:viewer:$revision:$fullRes")
+            // The picture already on screen stays until the finished or sharper one is decoded: no blank frame.
+            .placeholderMemoryCacheKey(
+                if (fullRes) "${item.uri}:viewer:$revision:false" else "${item.uri}:viewer:${(revision - 1).coerceAtLeast(0)}:false"
+            )
             .apply { if (fullRes) size(Size.ORIGINAL).allowHardware(false) }
             .crossfade(false)
             .build()
@@ -297,6 +302,20 @@ private fun PhotoPage(item: MediaItem, active: Boolean, onTap: () -> Unit) {
                     translationY = offset.y
                 }
         )
+        if (enhancing) {
+            Text(
+                "Enhancing",
+                color = Color.White,
+                fontSize = 13.sp,
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .statusBarsPadding()
+                    .padding(top = 96.dp)
+                    .clip(CircleShape)
+                    .background(Color.Black.copy(alpha = 0.5f))
+                    .padding(horizontal = 12.dp, vertical = 4.dp)
+            )
+        }
         if (scale > 1.01f) {
             Text(
                 "%.1fx".format(scale),

@@ -1,5 +1,23 @@
 # Changelog
 
+## Unreleased
+
+- Android HDR: each frame's own tone curve is measured from the frames, so a phone's JPEG merges without bands where one
+  frame hands over to the next (a test ramp jumped up to 48 levels before, 1 now). Recovered highlights keep their
+  detail (stripes in a bright window: under 2 levels apart before, 13 now) and areas blown out in every frame stay
+  white instead of turning grey.
+- Android HDR: the darker and brighter frames are set straight on the sensor where the phone allows it, a few frames
+  instead of waiting for auto-exposure, and only the frames the scene needs are taken. A frame that comes back with
+  the old exposure is taken again.
+- Android HDR switched on uses the phone maker's own HDR where the phone has it (many Samsung and Pixel models).
+- Android Photo: high-contrast scenes now get real HDR frames automatically, not only the HDR look on one frame.
+- Android: Photo, Portrait, Night and zoomed photos are finished for their own light: backlight lifts the dark parts and
+  holds the bright ones, dim and flat light get a lift, and grainy photos get less sharpening and more cleanup.
+- Android: the thumbnail can be tapped while a photo is still being taken; the viewer opens as soon as the camera has
+  the frames, shows the photo at once and says "Enhancing" until the finished version replaces it, without a blank frame.
+- Android: the camera starts loading when the app opens, and switching modes fades from the last picture into the new
+  live view instead of going black.
+
 ## 1.4.0.0
 
 - Android: the image engine is now written in Rust and uses all processor cores.

@@ -26,7 +26,9 @@ data class BindConfig(
     val wide: Boolean,
     val jpegQuality: Int,
     val videoRes: VideoResolution,
-    val scanInPhoto: Boolean
+    val scanInPhoto: Boolean,
+    /** HDR is switched on in Photo: use the phone maker's own HDR where the phone has it. */
+    val hdr: Boolean = false
 )
 
 /** What the current camera can do in Pro mode. */

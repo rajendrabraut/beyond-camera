@@ -22,6 +22,7 @@ object ProcessingQueue {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val jobs = Channel<suspend () -> Unit>(Channel.UNLIMITED)
     private val revisions = mutableStateMapOf<String, Int>()
+    private val pending = mutableStateMapOf<String, Boolean>()
     private val activeCaptures = MutableStateFlow(0)
 
     init {
@@ -43,6 +44,9 @@ object ProcessingQueue {
     // MediaStore can return a volume-specific URI for the same image ID.
     fun revision(uri: Uri): Int = uri.lastPathSegment?.let { revisions[it] } ?: 0
 
+    /** True while the photo's finished version is still being made. Its instant version shows meanwhile. */
+    fun isPending(uri: Uri): Boolean = uri.lastPathSegment?.let { pending[it] } == true
+
     fun submit(
         context: Context,
         uri: Uri,
@@ -53,6 +57,8 @@ object ProcessingQueue {
         fullRes: File? = null,
         instantRotation: Int = rotation
     ) {
+        val id = uri.lastPathSegment
+        if (id != null) scope.launch(Dispatchers.Main) { pending[id] = true }
         jobs.trySend {
             val replaced = try {
                 PhotoProcessor.finish(context, uri, rotation, edit, location, extraFrames, fullRes, instantRotation)
@@ -66,9 +72,11 @@ object ProcessingQueue {
                 extraFrames.forEach { it.delete() }
                 fullRes?.delete()
             }
-            if (replaced) {
-                val id = uri.lastPathSegment ?: return@trySend
-                withContext(Dispatchers.Main) { revisions[id] = revision(uri) + 1 }
+            if (id != null) {
+                withContext(Dispatchers.Main) {
+                    if (replaced) revisions[id] = revision(uri) + 1
+                    pending.remove(id)
+                }
             }
         }
     }

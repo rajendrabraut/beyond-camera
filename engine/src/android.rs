@@ -151,10 +151,10 @@ extern "system" fn Java_com_beyond_camera_engine_RustEngine_burstRecover(env: En
 #[allow(clippy::too_many_arguments)]
 extern "system" fn Java_com_beyond_camera_engine_RustEngine_finish(
     env: Env, _: Object, handle: i64, photo: Object,
-    shadows: f32, highlights: f32, chroma: f32, sharpen: f32, saturation: f32, gain: f32, grain: f32,
+    shadows: f32, highlights: f32, chroma: f32, sharpen: f32, saturation: f32, gain: f32, grain: f32, adapt: f32,
 ) -> bool {
     let limit = if handle == 0 { None } else { session(handle).burst.temporal.as_ref() };
-    let p = Params { shadows, highlights, chroma, sharpen, saturation, gain, grain };
+    let p = Params { shadows, highlights, chroma, sharpen, saturation, gain, grain, adapt };
     with_pixels(env, photo, |w, h, px| {
         finish::finish(w, h, px, &p, limit);
         true

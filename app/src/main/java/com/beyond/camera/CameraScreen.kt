@@ -15,6 +15,9 @@ import androidx.camera.core.ImageCapture
 import androidx.camera.video.Recording
 import androidx.camera.video.VideoRecordEvent
 import androidx.camera.view.PreviewView
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
@@ -65,14 +68,19 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
@@ -81,10 +89,13 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.exifinterface.media.ExifInterface
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.Observer
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.beyond.camera.camera.BindConfig
+import com.beyond.camera.camera.BracketPlan
 import com.beyond.camera.camera.CameraEngine
 import com.beyond.camera.camera.CameraMode
 import com.beyond.camera.engine.EngineTuning
@@ -103,6 +114,7 @@ import com.beyond.camera.settings.AspectRatioOption
 import com.beyond.camera.settings.HoldShutterAction
 import com.beyond.camera.settings.VideoResolution
 import com.beyond.camera.settings.VolumeKeyAction
+import java.io.ByteArrayInputStream
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
@@ -119,6 +131,8 @@ import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.hypot
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.withTimeoutOrNull
 
 /** Remembers the mode and lens while the app is open, across trips to Settings or the viewer. */
 object Session {
@@ -150,9 +164,6 @@ private const val LOW_LIGHT_FRAMES = 4
 // Frames combined for more detail when the camera has few pixels.
 private const val LOW_RESOLUTION_FRAMES = 5
 
-// Exposure steps for HDR after the normal frame, in stops: one for bright areas, one for dark ones.
-private val HDR_STEPS = listOf(-2f, 2f)
-
 private class Still(val file: File, val rotation: Int)
 
 /** Takes [count] full-resolution stills back to back into cache files. Keeps what it got if one fails. */
@@ -177,12 +188,40 @@ private suspend fun takeStills(context: Context, engine: CameraEngine, count: In
     }
 }
 
-/** Adds a darker and a brighter frame for HDR, and always returns the camera to its normal exposure. */
-private suspend fun takeHdrStills(context: Context, engine: CameraEngine, into: MutableList<Still>) {
+/** How much light a JPEG took in, from its EXIF: ISO x seconds, or 0 when it doesn't say. */
+private fun exposureOf(exif: ExifInterface): Double =
+    exif.getAttributeDouble(ExifInterface.TAG_EXPOSURE_TIME, 0.0) *
+        exif.getAttributeInt(ExifInterface.TAG_PHOTOGRAPHIC_SENSITIVITY, 0)
+
+private fun exposureOf(file: File): Double = runCatching { exposureOf(ExifInterface(file)) }.getOrDefault(0.0)
+
+private fun exposureOf(jpeg: ByteArray): Double =
+    runCatching { exposureOf(ExifInterface(ByteArrayInputStream(jpeg))) }.getOrDefault(0.0)
+
+/**
+ * Adds the darker and brighter frames for HDR that [steps] asks for, and always returns the camera to its normal
+ * exposure. [normal] is the normal frame's light (see [exposureOf]), so a frame that left the camera before the new
+ * exposure reached the sensor (an older, buffered one) is noticed and taken again once.
+ */
+private suspend fun takeHdrStills(
+    context: Context, engine: CameraEngine, steps: List<Float>, normal: Double, into: MutableList<Still>
+) {
     try {
-        for (stops in HDR_STEPS) if (engine.shiftExposure(stops)) takeStills(context, engine, 1, into)
+        for (stops in steps) {
+            if (!engine.bracket(stops)) continue
+            for (attempt in 0 until 2) {
+                val before = into.size
+                takeStills(context, engine, 1, into)
+                val got = into.getOrNull(before) ?: break
+                val light = withContext(Dispatchers.IO) { exposureOf(got.file) }
+                if (BracketPlan.shifted(normal, light, stops)) break
+                into.removeAt(before)
+                got.file.delete()
+                if (attempt == 0) delay(40)
+            }
+        }
     } finally {
-        withContext(NonCancellable) { engine.shiftExposure(0f) }
+        withContext(NonCancellable) { engine.bracket(0f) }
     }
 }
 
@@ -265,6 +304,15 @@ fun CameraScreen(
     var qrChip by remember { mutableStateOf<QrResult?>(null) }
     var chipTick by remember { mutableLongStateOf(0L) }
     var autoRecord by remember { mutableStateOf(false) }
+    // The photo thumbnail was tapped while a photo was still being taken (its full-resolution and HDR frames need the
+    // camera). The viewer opens the moment they are in; the finishing itself carries on in the background.
+    var openViewerWhenDone by remember { mutableStateOf(false) }
+    LaunchedEffect(openViewerWhenDone, inFlight) {
+        if (openViewerWhenDone && inFlight == 0) {
+            openViewerWhenDone = false
+            onOpenViewer()
+        }
+    }
 
     val modeState = rememberUpdatedState(mode)
 
@@ -333,9 +381,25 @@ fun CameraScreen(
     }
     val wide = ratio == AspectRatioOption.R9_16 || ratio == AspectRatioOption.FULL
 
+    // While the camera restarts for another mode or lens, the last picture stays on screen and fades into the new
+    // live view, instead of the preview going black.
+    var frozen by remember { mutableStateOf<ImageBitmap?>(null) }
+    val veil = remember { Animatable(0f) }
+    var streaming by remember { mutableStateOf(false) }
+    DisposableEffect(previewView, owner) {
+        val watch = Observer<PreviewView.StreamState> { streaming = it == PreviewView.StreamState.STREAMING }
+        previewView.previewStreamState.observe(owner, watch)
+        onDispose { previewView.previewStreamState.removeObserver(watch) }
+    }
+
     LaunchedEffect(
-        mode, front, wide, settings.videoResolution, settings.pictureQuality, settings.scanQrInPhoto, engine.useWideLens
+        mode, front, wide, settings.videoResolution, settings.pictureQuality, settings.scanQrInPhoto, engine.useWideLens,
+        settings.hdr && mode == CameraMode.PHOTO
     ) {
+        if (streaming) {
+            frozen = runCatching { previewView.bitmap?.asImageBitmap() }.getOrNull()
+            if (frozen != null) veil.snapTo(1f)
+        }
         torch = false
         engine.bind(
             owner,
@@ -346,13 +410,21 @@ fun CameraScreen(
                 wide = wide,
                 jpegQuality = settings.pictureQuality.jpeg,
                 videoRes = settings.videoResolution,
-                scanInPhoto = settings.scanQrInPhoto
+                scanInPhoto = settings.scanQrInPhoto,
+                hdr = settings.hdr
             ),
             analyzer
         )
         engine.setFlashMode(flash.mode)
         engine.applyControls(if (mode == CameraMode.PRO) pro else null, settings.antiBanding)
         live.zoomTarget = engine.zoomRatio
+        if (frozen != null) {
+            // The old session's stream stops first (if it hasn't already), then the new one starts.
+            withTimeoutOrNull(300) { snapshotFlow { streaming }.first { !it } }
+            withTimeoutOrNull(1_500) { snapshotFlow { streaming }.first { it } }
+            veil.animateTo(0f, tween(durationMillis = 220))
+            frozen = null
+        }
     }
     LaunchedEffect(pro, settings.antiBanding) {
         if (engine.bound) engine.applyControls(if (mode == CameraMode.PRO) pro else null, settings.antiBanding)
@@ -404,8 +476,17 @@ fun CameraScreen(
             (mode == CameraMode.PHOTO || mode == CameraMode.PRO || mode == CameraMode.PORTRAIT)
         val snapshot = if (instant) engine.photoSnapshot() else null
         val still = snapshot == null
-        // HDR takes a normal, a darker and a brighter frame. The next photo has to wait for the normal exposure.
-        val bracket = settings.hdr && mode == CameraMode.PHOTO && flash == FlashSetting.OFF && !originalOnly && engine.canBracket
+        // Scene-aware Photo: in dim light, merge extra full-resolution shots in the background (no waiting);
+        // in high-contrast light, take real HDR frames. A manual HDR choice always wins.
+        val smartPhoto = mode == CameraMode.PHOTO && settings.smartProcessing && !settings.hdr && !originalOnly
+        val autoNight = smartPhoto && flash == FlashSetting.OFF && engine.scene == Scene.LOW_LIGHT
+        val autoHdr = smartPhoto && engine.scene == Scene.HIGH_CONTRAST
+        // HDR adds a darker and/or a brighter frame (only those the scene needs). The next photo waits for the normal
+        // exposure to come back, a few frames when the sensor is set directly. With the phone maker's HDR switched on,
+        // the camera does all of it itself and [canBracket] is false.
+        val bracket = (settings.hdr || autoHdr) && mode == CameraMode.PHOTO && flash == FlashSetting.OFF &&
+            !originalOnly && engine.canBracket
+        val hdrSteps = if (bracket) engine.toneShares().let { (clipped, shadows) -> BracketPlan.steps(clipped, shadows) } else emptyList()
         if (capturing && (still || bracket || mergeCapturing)) return false
         playSound(MediaActionSound.SHUTTER_CLICK)
         flashTick = System.nanoTime()
@@ -417,11 +498,6 @@ fun CameraScreen(
         val saveLocation = settings.saveLocation
         val jpegQuality = settings.pictureQuality.jpeg
         val night = mode == CameraMode.NIGHT && !engine.usingExtension
-        // Scene-aware Photo: in dim light, merge extra full-resolution shots in the background (no waiting);
-        // in high-contrast light, use the HDR look. A manual HDR choice always wins.
-        val smartPhoto = mode == CameraMode.PHOTO && settings.smartProcessing && !settings.hdr && !originalOnly
-        val autoNight = smartPhoto && flash == FlashSetting.OFF && engine.scene == Scene.LOW_LIGHT
-        val autoHdr = smartPhoto && engine.scene == Scene.HIGH_CONTRAST
         val photoFrames = when {
             autoNight -> LOW_LIGHT_FRAMES
             smartPhoto && !autoHdr && flash == FlashSetting.OFF && engine.lowResolution -> LOW_RESOLUTION_FRAMES
@@ -469,7 +545,10 @@ fun CameraScreen(
                     stillsJob = scope.launch(start = CoroutineStart.UNDISPATCHED) {
                         try {
                             takeStills(app, engine, photoFrames, stills)
-                            if (bracket && stills.isNotEmpty()) takeHdrStills(app, engine, stills)
+                            if (bracket && stills.isNotEmpty()) {
+                                val normal = withContext(Dispatchers.IO) { exposureOf(stills.first().file) }
+                                takeHdrStills(app, engine, hdrSteps, normal, stills)
+                            }
                         } finally {
                             pendingStills.decrementAndGet()
                         }
@@ -500,7 +579,11 @@ fun CameraScreen(
             val moreFrames = if (mergeNight) nightFrames - 1 else if (still) photoFrames - 1 else 0
             if (moreFrames > 0 || (still && bracket)) {
                 stillsJob = scope.launch(start = CoroutineStart.UNDISPATCHED) {
-                    if (bracket) takeHdrStills(app, engine, stills) else takeStills(app, engine, moreFrames, stills)
+                    if (bracket) {
+                        takeHdrStills(app, engine, hdrSteps, withContext(Dispatchers.Default) { exposureOf(frame.jpeg) }, stills)
+                    } else {
+                        takeStills(app, engine, moreFrames, stills)
+                    }
                 }
             }
             val (uri, location) = withContext(photoStorage) {
@@ -812,6 +895,14 @@ fun CameraScreen(
     ) {
         Box(previewModifier.clipToBounds()) {
             AndroidView(factory = { previewView }, modifier = Modifier.fillMaxSize())
+            frozen?.let { picture ->
+                Image(
+                    bitmap = picture,
+                    contentDescription = null,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.fillMaxSize().graphicsLayer { alpha = veil.value }
+                )
+            }
             Box(
                 Modifier
                     .fillMaxSize()
@@ -875,7 +966,7 @@ fun CameraScreen(
                 if (settings.smartProcessing && !settings.hdr) {
                     when (engine.scene) {
                         Scene.LOW_LIGHT -> SceneBadge(Icons.Filled.NightsStay, "Low light: extra shots are merged")
-                        Scene.HIGH_CONTRAST -> SceneBadge(Icons.Filled.HdrAuto, "High contrast: HDR look applied")
+                        Scene.HIGH_CONTRAST -> SceneBadge(Icons.Filled.HdrAuto, "High contrast: HDR on")
                         Scene.NORMAL -> Unit
                     }
                 }
@@ -971,7 +1062,11 @@ fun CameraScreen(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Thumb(last, onClick = { if (!isRecording && !operationBusy && inFlight == 0) onOpenViewer() })
+                Thumb(last, waiting = openViewerWhenDone, onClick = {
+                    val free = !isRecording && !operationBusy
+                    if (free && inFlight != 0) openViewerWhenDone = true
+                    if (free && inFlight == 0) onOpenViewer()
+                })
 
                 if (mode == CameraMode.SCAN) {
                     Text(

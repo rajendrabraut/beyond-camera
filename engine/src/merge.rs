@@ -88,8 +88,11 @@ pub struct Burst {
     hdr: bool,
     quarters: Vec<Luma>,
     pub reference: usize,
-    /// Brings each frame to the reference's brightness, in linear light.
+    /// Brings each frame to the reference's brightness, in linear light: one number per frame, enough to follow motion.
     gains: Vec<f32>,
+    /// What each 8-bit value of a frame means in the reference's linear light. Measured from the frames themselves,
+    /// because a phone's JPEG has its own tone curve, and one gain per frame leaves bands where frames hand over.
+    response: Vec<[f32; 256]>,
     motions: Vec<Option<Motion>>,
     pub noise: Noise,
     pub temporal: Option<Noise>,
@@ -97,7 +100,10 @@ pub struct Burst {
 
 impl Burst {
     pub fn new(w: usize, h: usize, hdr: bool) -> Burst {
-        Burst { w, h, hdr, quarters: vec![], reference: 0, gains: vec![], motions: vec![], noise: [0.0; 256], temporal: None }
+        Burst {
+            w, h, hdr, quarters: vec![], reference: 0, gains: vec![], response: vec![], motions: vec![], noise: [0.0; 256],
+            temporal: None,
+        }
     }
 
     pub fn add(&mut self, quarter: Luma) {
@@ -118,6 +124,11 @@ impl Burst {
             let lut = exposure_lut(self.gains[i]);
             let d = q[i].d.iter().map(|&v| lut[v as usize]).collect();
             Some(track(&levels, &pyramid(Luma { w: q[i].w, h: q[i].h, d })))
+        });
+        let motions = &self.motions;
+        self.response = par::map(q.len(), |i| match &motions[i] {
+            Some(m) if self.hdr => response(&q[r], &q[i], median(&m.d), self.gains[i]),
+            _ => linear(self.gains[i]),
         });
     }
 
@@ -161,9 +172,11 @@ impl Burst {
     pub fn merge(&self, y0: usize, bands: &[Band], out: &mut [u8]) {
         let w = self.w;
         let ghost = self.ghost_table();
-        let luts: Vec<[u8; 256]> = self.gains.iter().map(|&g| exposure_lut(g)).collect();
-        let white = self.gains.iter().fold(1f32, |a, &b| a.max(b));
+        let luts: Vec<[u8; 256]> = self.response.iter().map(to_reference).collect();
+        // Headroom above the brightest light a frame can show, so recovered highlights keep their texture below white.
+        let white = 1.5 * self.response.iter().fold(1f32, |a, r| a.max(r[CLIPPED as usize]));
         let norm = 1.18 / (1.0 + 0.18 / (white * white));
+        let floors: Vec<f32> = self.response.iter().map(|r| r[CLIPPED as usize]).collect();
         par::chunks(out, w * TILE * 4, |strip, out| {
             let y0 = y0 + strip * TILE;
             let rows = out.len() / (w * 4);
@@ -171,11 +184,13 @@ impl Burst {
             let from = (y0 - base.top) * w * 4;
             let base = &base.px[from..from + out.len()];
             let mut light = vec![[0f32; 4]; if self.hdr { TILE * TILE } else { 0 }];
+            // In HDR, the least light a pixel can have had: a clipped pixel says the scene was at least that bright.
+            let mut floor = vec![0f32; if self.hdr { TILE * TILE } else { 0 }];
             let mut sums = vec![[0u32; 4]; TILE * TILE];
             for x0 in (0..w).step_by(TILE) {
                 let cols = TILE.min(w - x0);
                 let tile = Tile { w, x0, cols, y0, rows, base };
-                if self.hdr { tile.start_hdr(&mut light) } else { tile.start(&mut sums) }
+                if self.hdr { tile.start_hdr(&mut light, &mut floor, floors[self.reference]) } else { tile.start(&mut sums) }
                 for (i, band) in bands.iter().enumerate() {
                     let Some(m) = &self.motions[i] else { continue };
                     let d = m.d[(y0 / TILE).min(m.ty - 1) * m.tx + (x0 / TILE).min(m.tx - 1)];
@@ -184,7 +199,8 @@ impl Burst {
                     let (lo, hi) = (1.8 * sigma + 3.0, 4.5 * sigma + 10.0);
                     let trust = (256.0 * (hi - error) / (hi - lo)).clamp(0.0, 256.0) as u32;
                     if self.hdr {
-                        tile.add_hdr(band, dx, dy, trust, &ghost, &luts[i], self.gains[i], &mut light);
+                        let lut = (&luts[i], &self.response[i]);
+                        tile.add_hdr(band, dx, dy, trust, &ghost, lut, floors[i], &mut light, &mut floor);
                     } else if trust > 0 {
                         tile.add(band, dx, dy, trust, &ghost, &mut sums);
                     }
@@ -195,8 +211,12 @@ impl Burst {
                         let rgb = if self.hdr {
                             // Recovered highlights are compressed to fit; mid-grey keeps its place.
                             let [r, g, b, n] = light[y * TILE + x];
-                            let l = (0.2126 * r + 0.7152 * g + 0.0722 * b) / n;
-                            let s = norm * (1.0 + l / (white * white)) / (1.0 + l) / n;
+                            let mut l = (0.2126 * r + 0.7152 * g + 0.0722 * b) / n;
+                            // Blown out in every frame: as bright as the darkest frame could show, never grey.
+                            let wanted = floor[y * TILE + x];
+                            let lift = if l < wanted { wanted / l.max(1e-6) } else { 1.0 };
+                            l *= lift;
+                            let s = lift * norm * (1.0 + l / (white * white)) / (1.0 + l) / n;
                             [from_lin(r * s), from_lin(g * s), from_lin(b * s)]
                         } else {
                             let [r, g, b, n] = sums[y * TILE + x];
@@ -322,35 +342,52 @@ impl Tile<'_> {
         }
     }
 
-    fn start_hdr(&self, light: &mut [[f32; 4]]) {
+    fn start_hdr(&self, light: &mut [[f32; 4]], floor: &mut [f32], clip: f32) {
         for y in 0..self.rows {
             for x in 0..self.cols {
                 let p = self.base(x, y);
-                let n = if clipped(p) { 0.02 } else { well_exposed(p) + 0.03 };
-                light[y * TILE + x] = [to_lin(p[0]) * n, to_lin(p[1]) * n, to_lin(p[2]) * n, n];
+                let over = clipped(p);
+                // A clipped reference only says "at least this bright" (kept in `floor`), so it barely counts.
+                let n = ((well_exposed(p) + 0.03) * headroom(p)).max(1e-4);
+                let c = [to_lin(p[0]), to_lin(p[1]), to_lin(p[2])];
+                light[y * TILE + x] = [c[0] * n, c[1] * n, c[2] * n, n];
+                floor[y * TILE + x] = if over { clip } else { lum(c) * (1.0 - headroom(p)) };
             }
         }
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn add_hdr(&self, band: &Band, dx: i32, dy: i32, trust: u32, ghost: &[u16], lut: &[u8; 256], gain: f32, light: &mut [[f32; 4]]) {
+    fn add_hdr(
+        &self, band: &Band, dx: i32, dy: i32, trust: u32, ghost: &[u16], (lut, lin): (&[u8; 256], &[f32; 256]), clip: f32,
+        light: &mut [[f32; 4]], floor: &mut [f32],
+    ) {
         let (xs, ys, corner) = self.overlap(band, dx, dy);
         for y in ys {
             for x in xs.clone() {
                 let k = (corner + (y * self.w + x) as i64) as usize * 4;
                 let q = &band.px[k..k + 4];
+                let p = self.base(x, y);
+                // Near white in the reference, a frame that shows the same scene says how bright it was at least: all
+                // of it when clipped there too, and more of its own reading the closer that comes to its white.
+                let near_white = headroom(p) < 1.0 && trust >= 128;
                 if clipped(q) {
+                    if near_white {
+                        floor[y * TILE + x] = floor[y * TILE + x].max(clip);
+                    }
                     continue;
                 }
-                let p = self.base(x, y);
-                let mut n = well_exposed(q);
+                if near_white {
+                    let c = [lin[q[0] as usize], lin[q[1] as usize], lin[q[2] as usize]];
+                    floor[y * TILE + x] = floor[y * TILE + x].max(lum(c) * (1.0 - headroom(q)));
+                }
+                let mut n = well_exposed(q) * headroom(q);
                 if !clipped(p) {
                     // Trust this frame only where it shows the same scene as the reference.
                     let g = p[1];
                     n *= ghost[(g as usize) << 8 | g.abs_diff(lut[q[1] as usize]) as usize] as f32 / 256.0 * trust as f32 / 256.0;
                 }
                 let s = &mut light[y * TILE + x];
-                (0..3).for_each(|c| s[c] += to_lin(q[c]) * gain * n);
+                (0..3).for_each(|c| s[c] += lin[q[c] as usize] * n);
                 s[3] += n;
             }
         }
@@ -359,6 +396,17 @@ impl Tile<'_> {
 
 fn clipped(p: &[u8]) -> bool {
     p[..3].iter().any(|&v| v >= CLIPPED)
+}
+
+fn lum(c: [f32; 3]) -> f32 {
+    0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]
+}
+
+/// 1 well below white, falling to 0 at the clipping point: the tone curve's shoulder bends values there, so a frame
+/// hands over gradually instead of at one level, which would leave a visible step.
+fn headroom(p: &[u8]) -> f32 {
+    let top = p[0].max(p[1]).max(p[2]);
+    ((CLIPPED as f32 - top as f32) / 24.0).clamp(0.0, 1.0)
 }
 
 fn well_exposed(p: &[u8]) -> f32 {
@@ -371,20 +419,121 @@ fn well_exposed(p: &[u8]) -> f32 {
     TABLE[luma(p) as usize]
 }
 
+/// Each value at one gain in linear light: what an sRGB picture would mean.
+fn linear(gain: f32) -> [f32; 256] {
+    std::array::from_fn(|v| to_lin(v as u8) * gain)
+}
+
+/// The reference's 8-bit value for each value of a frame.
+fn to_reference(lin: &[f32; 256]) -> [u8; 256] {
+    std::array::from_fn(|v| from_lin(lin[v]))
+}
+
+/// Linear light of a fractional 8-bit value.
+fn to_lin_f(v: f32) -> f32 {
+    let v = v.clamp(0.0, 255.0);
+    let i = (v as usize).min(254);
+    to_lin(i as u8) + (to_lin(i as u8 + 1) - to_lin(i as u8)) * (v - i as f32)
+}
+
+/// What each value of `frame` means in the reference's linear light, from the pixels the two share (a comparametric
+/// estimate, after Mann and Picard 1995 and Grossberg and Nayar 2003). `shift` lines the frame up with the reference,
+/// in quarter-size pixels. Values the reference can't vouch for (clipped there, or never seen) keep the nearest
+/// measured ratio, so the curve stays smooth and only ever rises.
+fn response(reference: &Luma, frame: &Luma, (dx, dy): (i32, i32), gain: f32) -> [f32; 256] {
+    // Below the toe the reference is mostly noise; near its top the phone's shoulder and clipping bend it.
+    const LOW: u8 = 3;
+    const HIGH: u8 = CLIPPED - 6;
+    let mut hist = vec![[0u32; 256]; 256];
+    for y in (0..reference.h).step_by(2) {
+        let fy = y as i32 + dy;
+        if fy < 0 || fy >= frame.h as i32 {
+            continue;
+        }
+        for x in (0..reference.w).step_by(2) {
+            let fx = x as i32 + dx;
+            if fx < 0 || fx >= frame.w as i32 {
+                continue;
+            }
+            let (a, b) = (reference.d[y * reference.w + x], frame.d[fy as usize * frame.w + fx as usize]);
+            if (LOW..=HIGH).contains(&a) && (1..CLIPPED).contains(&b) {
+                hist[b as usize][a as usize] += 1;
+            }
+        }
+    }
+    let total: u32 = hist.iter().map(|h| h.iter().sum::<u32>()).sum();
+    let enough = (total / 2000).max(12);
+    let mut ratio = [f32::NAN; 256];
+    for v in 1..256 {
+        let h = &hist[v];
+        let n: u32 = h.iter().sum();
+        if n < enough {
+            continue;
+        }
+        // Median, read between levels so neighbouring values don't share one answer.
+        let half = n as f32 / 2.0;
+        let mut seen = 0.0;
+        for (a, &c) in h.iter().enumerate() {
+            if c > 0 && seen + c as f32 >= half {
+                let at = a as f32 - 0.5 + (half - seen) / c as f32;
+                ratio[v] = to_lin_f(at) / to_lin(v as u8);
+                break;
+            }
+            seen += c as f32;
+        }
+    }
+    let known: Vec<usize> = (0..256).filter(|&v| ratio[v].is_finite()).collect();
+    if known.is_empty() {
+        return linear(gain);
+    }
+    // Fill the gaps: inside, from the measured neighbours; beyond them, the nearest measured ratio.
+    for v in 0..256 {
+        if ratio[v].is_finite() {
+            continue;
+        }
+        let below = known.iter().rev().find(|&&k| k < v);
+        let above = known.iter().find(|&&k| k > v);
+        ratio[v] = match (below, above) {
+            (Some(&a), Some(&b)) => ratio[a] + (ratio[b] - ratio[a]) * (v - a) as f32 / (b - a) as f32,
+            (Some(&a), None) => ratio[a],
+            (None, Some(&b)) => ratio[b],
+            (None, None) => gain,
+        };
+    }
+    // Calm the medians' noise, keep every ratio near the measured gain, then make sure brighter stays brighter.
+    let smooth: Vec<f32> = (0..256usize)
+        .map(|v| {
+            let (from, to) = (v.saturating_sub(3), (v + 3).min(255));
+            (from..=to).map(|k| ratio[k]).sum::<f32>() / (to - from + 1) as f32
+        })
+        .collect();
+    let mut out = [0f32; 256];
+    for v in 1..256 {
+        let r = smooth[v].clamp(gain / 4.0, gain * 4.0);
+        out[v] = (to_lin(v as u8) * r).max(out[v - 1] * 1.0001 + 1e-6);
+    }
+    out
+}
+
 fn exposure_lut(gain: f32) -> [u8; 256] {
     std::array::from_fn(|v| if gain == 1.0 { v as u8 } else { from_lin(to_lin(v as u8) * gain) })
 }
 
 /// Linear-light ratio reference / frame over pixels that are well exposed in both.
 fn exposure_ratio(a: &Luma, b: &Luma) -> f32 {
-    let usable = 25..=225;
+    // Well-exposed pixels first; a scene of deep shadow and glare has few, so then nearly every unclipped one.
+    let strict = ratio_over(a, b, 25..=225);
+    if strict.is_finite() { strict } else { ratio_over(a, b, 4..=245) }
+}
+
+fn ratio_over(a: &Luma, b: &Luma, usable: std::ops::RangeInclusive<u8>) -> f32 {
     let mut ratios: Vec<f32> = (a.d.iter().zip(&b.d))
         .step_by(3)
         .filter(|(a, b)| usable.contains(*a) && usable.contains(*b))
         .map(|(&a, &b)| to_lin(a) / to_lin(b))
         .collect();
     if ratios.len() < 100 {
-        return 1.0;
+        return if usable.start() == &4 { 1.0 } else { f32::NAN };
     }
     let mid = ratios.len() / 2;
     ratios.select_nth_unstable_by(mid, f32::total_cmp).1.clamp(0.05, 20.0)

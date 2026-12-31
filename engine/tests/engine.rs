@@ -4,8 +4,8 @@ use beyond_engine::{Params, Rgba, finish, noise, process};
 
 const W: usize = 320;
 const H: usize = 210; // not a multiple of the strips and tiles
-const PLAIN: Params = Params { shadows: 0.0, highlights: 0.0, chroma: 0.45, sharpen: 0.0, saturation: 1.0, gain: 1.0, grain: 0.6 };
-const NIGHT: Params = Params { shadows: 0.4, highlights: 0.45, chroma: 0.85, sharpen: 0.3, saturation: 1.08, gain: 1.3, grain: 0.85 };
+const PLAIN: Params = Params { shadows: 0.0, highlights: 0.0, chroma: 0.45, sharpen: 0.0, saturation: 1.0, gain: 1.0, grain: 0.6, adapt: 0.0 };
+const NIGHT: Params = Params { shadows: 0.4, highlights: 0.45, chroma: 0.85, sharpen: 0.3, saturation: 1.08, gain: 1.3, grain: 0.85, adapt: 0.0 };
 
 fn paint(seed: u64, noise: f32, scene: impl Fn(f32, f32) -> f32) -> Vec<u8> {
     let mut s = seed;
@@ -119,15 +119,27 @@ fn exposed(seed: u64, light: f32) -> Vec<u8> {
     })
 }
 
+/// Brightness difference between the bright and the dim stripes, read from the middle of each stripe.
+fn stripes(px: &[u8], x0: usize, x1: usize) -> f32 {
+    let (mut on, mut off, mut n_on, mut n_off) = (0.0, 0.0, 0.0, 0.0);
+    for x in (x0..x1).filter(|x| (2..6).contains(&(x % 8))) {
+        let m = stats(W, px, (x, 20, x + 1, 190)).0;
+        if (x / 8) % 2 == 0 { (on, n_on) = (on + m, n_on + 1.0) } else { (off, n_off) = (off + m, n_off + 1.0) }
+    }
+    on / n_on - off / n_off
+}
+
 #[test]
 fn hdr_brings_back_highlights_and_keeps_shadows() {
     let burst = [exposed(1, 1.0), exposed(2, 0.25), exposed(3, 4.0)];
-    let (bright, dark) = ((170, 20, 310, 190), (10, 20, 150, 190));
-    assert!(stats(W, &burst[0], bright).1 < 3.0, "the normal exposure is blown out");
+    assert!(stripes(&burst[0], 176, 304) < 2.0, "the normal exposure is blown out");
     let out = merge(&burst, &PLAIN, true, false).2;
-    assert!(stats(W, &out, bright).1 > 12.0, "highlights {:?}", stats(W, &out, bright));
-    assert!(stats(W, &out, dark).1 > 2.0, "shadows {:?}", stats(W, &out, dark));
-    assert!(stats(W, &out, bright).0 > stats(W, &out, dark).0 + 60.0, "the window stays the brightest part");
+    // Before 1.5 the window's stripes came back at under 2 levels apart and the window turned grey (204).
+    assert!(stripes(&out, 176, 304) > 8.0, "highlights {}", stripes(&out, 176, 304));
+    assert!(stripes(&out, 16, 144) > 4.0, "shadows {}", stripes(&out, 16, 144));
+    let (window, room) = (stats(W, &out, (170, 20, 310, 190)).0, stats(W, &out, (10, 20, 150, 190)).0);
+    assert!(window > 225.0, "a bright window is not grey: {window}");
+    assert!(window > room + 150.0, "the window stays the brightest part");
 }
 
 #[test]
@@ -147,4 +159,61 @@ fn odd_sizes_and_single_frames_work() {
     assert_eq!(process(37, 21, &[&small], &NIGHT, false, false).2.len(), small.len());
     let tiny = vec![90u8; 5 * 3 * 4];
     assert_eq!(process(5, 3, &[&tiny, &tiny], &NIGHT, false, true).2.len(), tiny.len());
+}
+
+/// A phone's JPEG is not plain sRGB: its tone curve has a stronger toe and a soft shoulder.
+fn phone_curve(c: f32) -> f32 {
+    let c = c.max(0.0);
+    let filmic = c * (2.51 * c + 0.03) / (c * (2.43 * c + 0.59) + 0.14); // a common filmic shoulder
+    let s = filmic.clamp(0.0, 1.0);
+    255.0 * if s <= 0.0031308 { s * 12.92 } else { 1.055 * s.powf(1.0 / 2.4) - 0.055 }
+}
+
+/// Light rises smoothly over 12 stops from left to right.
+fn ramp(x: f32, _: f32) -> f32 {
+    0.004 * 2f32.powf(x / W as f32 * 12.0)
+}
+
+fn phone_shot(seed: u64, noise: f32, light: f32) -> Vec<u8> {
+    paint(seed, noise, move |x, y| phone_curve(ramp(x, y) * light))
+}
+
+fn columns(px: &[u8]) -> Vec<f32> {
+    (0..W).map(|x| stats(W, px, (x, 40, x + 1, 170)).0).collect()
+}
+
+#[test]
+fn hdr_from_a_phone_tone_curve_has_no_bands() {
+    let burst = [phone_shot(1, 0.0, 1.0), phone_shot(2, 0.0, 0.25), phone_shot(3, 0.0, 4.0)];
+    let out = merge(&burst, &PLAIN, true, false).2;
+    let c = columns(&out);
+    // Four columns at a time, so the 8-bit steps of the frames themselves don't count.
+    let m: Vec<f32> = c.chunks_exact(4).map(|v| v.iter().sum::<f32>() / 4.0).collect();
+    let drop = m.windows(2).map(|v| v[0] - v[1]).fold(0f32, f32::max);
+    let band = m.windows(3).map(|v| (v[0] - 2.0 * v[1] + v[2]).abs()).fold(0f32, f32::max);
+    // Before 1.5 one gain per frame left jumps of up to 48 levels where the frames handed over.
+    assert!(drop <= 1.5, "brightness goes backwards by {drop}");
+    assert!(band <= 6.0, "a band where the frames hand over: {band}");
+}
+
+#[test]
+fn finishing_follows_the_light_of_the_photo() {
+    use beyond_engine::finish::{Scene, adapt};
+    let photo = Params { shadows: 0.22, highlights: 0.3, chroma: 0.45, sharpen: 0.25, saturation: 1.04, gain: 1.0, grain: 0.6, adapt: 1.0 };
+    let read = |px: &[u8]| Scene::read(W, H, px, &noise::measure(Rgba { w: W, h: H, px }, None));
+    // A person against a bright window: dark on the left, glare on the right.
+    let backlit = paint(1, 1.0, |x, _| if x < 200.0 { 14.0 } else { 252.0 });
+    let lifted = adapt(&read(&backlit), &photo);
+    assert!(lifted.shadows > photo.shadows + 0.15 && lifted.highlights > photo.highlights + 0.15);
+    // An evenly lit, clean, contrasty scene is left as it was.
+    let even = paint(2, 0.5, |x, y| 30.0 + 190.0 * ((x / 37.0).sin() * (y / 29.0).cos() * 0.5 + 0.5));
+    let kept = adapt(&read(&even), &photo);
+    assert!((kept.shadows - photo.shadows).abs() < 0.03 && (kept.sharpen - photo.sharpen).abs() < 0.03, "{kept:?}");
+    // Strong grain: less sharpening, more cleanup.
+    let grainy = paint(3, 9.0, |x, y| 60.0 + 100.0 * ((x / 37.0).sin() * (y / 29.0).cos() * 0.5 + 0.5));
+    let calm = adapt(&read(&grainy), &photo);
+    assert!(calm.sharpen < photo.sharpen && calm.chroma > photo.chroma);
+    // With adapt at 0 nothing moves.
+    let off = adapt(&read(&backlit), &Params { adapt: 0.0, ..photo });
+    assert_eq!(off.shadows, photo.shadows);
 }

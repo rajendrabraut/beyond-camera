@@ -21,6 +21,6 @@ internal object RustEngine {
     external fun burstRecover(burst: Long, out: Bitmap): Boolean
     external fun finish(
         burst: Long, photo: Bitmap, shadows: Float, highlights: Float, chroma: Float, sharpen: Float,
-        saturation: Float, gain: Float, grain: Float
+        saturation: Float, gain: Float, grain: Float, adapt: Float
     ): Boolean
 }

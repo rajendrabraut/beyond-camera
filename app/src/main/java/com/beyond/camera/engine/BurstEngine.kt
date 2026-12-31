@@ -28,7 +28,12 @@ object BurstEngine {
         /** Overall brightening in linear light (Night). Highlights are compressed, not clipped. */
         val gain: Float = 1f,
         /** 0..1: brightness-noise (grain) reduction. Follows the measured noise, so clean photos are untouched. */
-        val grain: Float = 0.6f
+        val grain: Float = 0.6f,
+        /**
+         * 0..1: how far the values above follow what the photo itself shows (backlight, dim or flat light, grain).
+         * Read from the finished pixels in the engine, so every photo gets settings for its own light.
+         */
+        val adapt: Float = 0f
     )
 
     /** Cameras up to this size take several frames for every photo. */
@@ -151,7 +156,7 @@ object BurstEngine {
     }
 
     private fun finish(burst: Long, photo: Bitmap, p: Params) {
-        RustEngine.finish(burst, photo, p.shadows, p.highlights, p.chroma, p.sharpen, p.saturation, p.gain, p.grain)
+        RustEngine.finish(burst, photo, p.shadows, p.highlights, p.chroma, p.sharpen, p.saturation, p.gain, p.grain, p.adapt)
     }
 
     private fun options(sample: Int = 1) = BitmapFactory.Options().apply {
