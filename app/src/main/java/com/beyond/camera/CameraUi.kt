@@ -32,6 +32,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Videocam
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
@@ -270,7 +271,7 @@ fun ShutterButton(
 }
 
 @Composable
-fun Thumb(item: MediaItem?, onClick: () -> Unit) {
+fun Thumb(item: MediaItem?, waiting: Boolean = false, onClick: () -> Unit) {
     Box(
         modifier = Modifier
             .size(54.dp)
@@ -286,7 +287,12 @@ fun Thumb(item: MediaItem?, onClick: () -> Unit) {
             val request = remember(item.uri, item.isVideo, revision) {
                 ImageRequest.Builder(context)
                     .data(item.uri)
-                    .apply { if (!item.isVideo) memoryCacheKey("${item.uri}:thumb:$revision") }
+                    .apply {
+                        if (!item.isVideo) {
+                            memoryCacheKey("${item.uri}:thumb:$revision")
+                            placeholderMemoryCacheKey("${item.uri}:thumb:${(revision - 1).coerceAtLeast(0)}")
+                        }
+                    }
                     .build()
             }
             AsyncImage(
@@ -297,6 +303,10 @@ fun Thumb(item: MediaItem?, onClick: () -> Unit) {
             )
             if (item.isVideo) {
                 Icon(Icons.Filled.Videocam, null, tint = Color.White, modifier = Modifier.size(20.dp))
+            }
+            // Tapped while the photo is still being taken: it opens as soon as the camera has the frames it needs.
+            if (waiting) {
+                CircularProgressIndicator(color = Color.White, strokeWidth = 2.dp, modifier = Modifier.size(24.dp))
             }
         }
     }

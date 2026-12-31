@@ -12,6 +12,8 @@ pub fn finish(w: usize, h: usize, px: &mut [u8], p: &Params, limit: Option<&Nois
         return;
     }
     let before = noise::measure(Rgba { w, h, px }, None);
+    let adapted = adapt(&Scene::read(w, h, px, &before), p);
+    let p = &adapted;
     let mut grain = before;
     if let Some(limit) = limit {
         grain.iter_mut().zip(limit).for_each(|(g, l)| *g = g.min(*l));
@@ -23,6 +25,82 @@ pub fn finish(w: usize, h: usize, px: &mut [u8], p: &Params, limit: Option<&Nois
     }
     tone(w, h, px, p, 8.0 + 2.5 * noise::typical(&before));
     sharpen(w, h, px, p.sharpen);
+}
+
+/// What a photo shows about its light, read from a sample of its pixels.
+#[derive(Clone, Copy, Debug)]
+pub struct Scene {
+    /// Typical brightness in linear light (the log average, as a light meter reads it).
+    pub key: f32,
+    /// Share of pixels that are nearly white, and nearly black.
+    pub bright: f32,
+    pub dark: f32,
+    /// Distance between the 5th and the 95th percentile of brightness, in 8-bit levels.
+    pub spread: f32,
+    /// Typical grain in 8-bit levels.
+    pub grain: f32,
+}
+
+impl Scene {
+    pub fn read(w: usize, h: usize, px: &[u8], noise: &Noise) -> Scene {
+        let step = ((w * h) / 40_000).max(1);
+        let mut hist = [0u32; 256];
+        let mut log = 0f64;
+        let mut n = 0u32;
+        for p in px.chunks_exact(4).step_by(step) {
+            let v = luma(p);
+            hist[v as usize] += 1;
+            log += (to_lin(v as u8) as f64 + 1e-3).ln();
+            n += 1;
+        }
+        let n = n.max(1);
+        let share = |r: std::ops::RangeInclusive<usize>| r.map(|v| hist[v]).sum::<u32>() as f32 / n as f32;
+        let at = |q: f32| {
+            let mut seen = 0;
+            (0..256).find(|&v| {
+                seen += hist[v];
+                seen as f32 >= q * n as f32
+            }).unwrap_or(255) as f32
+        };
+        Scene {
+            key: ((log / n as f64).exp() - 1e-3).max(0.0) as f32,
+            bright: share(245..=255),
+            dark: share(0..=24),
+            spread: at(0.95) - at(0.05),
+            grain: noise::typical(noise),
+        }
+    }
+}
+
+/// Moves the settings toward what this photo's light needs, scaled by `p.adapt`. Bounded, so no photo is pushed far.
+/// After the camera makers' scene-aware tuning (backlight, dim light, haze); every rule follows a measurement.
+pub fn adapt(s: &Scene, p: &Params) -> Params {
+    let k = p.adapt.clamp(0.0, 1.0);
+    if k == 0.0 {
+        return *p;
+    }
+    let mut q = *p;
+    // Backlight: a lot of near-black and some glare together. Lift the dark parts, hold the bright ones.
+    let backlit = (s.dark / 0.25).min(1.0) * (s.bright / 0.03).min(1.0);
+    // Dim: the typical brightness is well below mid-grey.
+    let dim = ((0.09 - s.key) / 0.07).clamp(0.0, 1.0);
+    // Flat: haze, fog or overcast leave the photo's brightness bunched together.
+    let flat = ((150.0 - s.spread) / 90.0).clamp(0.0, 1.0) * (1.0 - dim);
+    // Grainy: sharpening would sharpen the grain too.
+    let grainy = ((s.grain - 2.0) / 4.0).clamp(0.0, 1.0);
+    q.shadows += k * (0.25 * backlit + 0.15 * dim);
+    q.highlights += k * (0.25 * backlit + 0.1 * (s.bright / 0.05).min(1.0));
+    q.saturation += k * 0.05 * flat;
+    q.sharpen = q.sharpen * (1.0 - 0.6 * k * grainy) + k * 0.08 * flat * (1.0 - grainy);
+    q.chroma += k * 0.2 * grainy;
+    q.grain += k * 0.15 * grainy;
+    q.shadows = q.shadows.clamp(0.0, 0.85);
+    q.highlights = q.highlights.clamp(0.0, 0.9);
+    q.chroma = q.chroma.clamp(0.0, 1.0);
+    q.grain = q.grain.clamp(0.0, 1.0);
+    q.sharpen = q.sharpen.clamp(0.0, 0.8);
+    q.adapt = 0.0;
+    q
 }
 
 fn luma_plane(w: usize, px: &[u8]) -> Vec<u8> {

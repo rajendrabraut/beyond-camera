@@ -29,7 +29,7 @@ pub struct Rgba<'a> {
     pub px: &'a [u8],
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub struct Params {
     /// 0..1: how much dark areas are lifted.
     pub shadows: f32,
@@ -44,6 +44,8 @@ pub struct Params {
     pub gain: f32,
     /// 0..1: grain reduction. Follows the measured noise, so clean photos are untouched.
     pub grain: f32,
+    /// 0..1: how far the settings above follow the photo itself (backlight, dim or flat light, noise). 0 keeps them.
+    pub adapt: f32,
 }
 
 /// Merges frames that are all in memory and finishes the result. With `hdr` the first frame must be the

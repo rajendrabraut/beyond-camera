@@ -180,7 +180,7 @@ fn score(bw: usize, bh: usize, got: &[f32], truths: &[Vec<f32>]) -> (f32, f32) {
     }).max_by(|a, b| a.0.total_cmp(&b.0)).unwrap()
 }
 
-const PLAIN: Params = Params { shadows: 0.0, highlights: 0.0, chroma: 0.45, sharpen: 0.25, saturation: 1.0, gain: 1.0, grain: 0.6 };
+const PLAIN: Params = Params { shadows: 0.0, highlights: 0.0, chroma: 0.45, sharpen: 0.25, saturation: 1.0, gain: 1.0, grain: 0.6, adapt: 0.0 };
 
 fn low_resolution(name: &str, light: f32, noise: f32) -> String {
     let (w, h) = (512, 384);

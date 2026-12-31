@@ -174,6 +174,7 @@ class CameraEngine(private val context: Context) {
     @Volatile private var meteredNs = 0L
     private var opticalStabilization = false
     private var nightPlan: NightExposure.Plan? = null
+    private var bracketPlan: BracketPlan.Exposure? = null
     private var controlsPro: ProState? = null
     private var controlsAntiBanding = AntiBanding.AUTO
 
@@ -281,15 +282,20 @@ class CameraEngine(private val context: Context) {
             val extMode = when {
                 cfg.mode == CameraMode.NIGHT -> ExtensionMode.NIGHT
                 cfg.mode == CameraMode.PORTRAIT -> ExtensionMode.BOKEH
+                // The phone maker's HDR merges in the camera's own processor, before JPEG, and needs no brackets
+                // from the app: on phones that have it (many Samsung and Pixel models), it is both better and quicker.
+                cfg.mode == CameraMode.PHOTO && cfg.hdr -> ExtensionMode.HDR
                 else -> null
             }
+            var analysisWithExtension = false
             if (extMode != null) {
-                val manager = extensions ?: runCatching {
-                    ExtensionsManager.getInstanceAsync(context, p).await(mainExecutor)
-                }.getOrNull()?.also { extensions = it }
+                val manager = extensions ?: extensionsManager(p)
                 if (manager != null && runCatching { manager.isExtensionAvailable(base, extMode) }.getOrDefault(false)) {
                     selector = manager.getExtensionEnabledCameraSelector(base, extMode)
                     extensionOn = true
+                    analysisWithExtension = runCatching {
+                        manager.isImageAnalysisSupported(base, extMode)
+                    }.getOrDefault(false)
                 }
             }
 
@@ -311,6 +317,7 @@ class CameraEngine(private val context: Context) {
             meteredIso = 0
             meteredNs = 0L
             nightPlan = null
+            bracketPlan = null
             liveClipped = 0f
             liveShadows = 0f
             scene = Scene.NORMAL
@@ -347,7 +354,7 @@ class CameraEngine(private val context: Context) {
                     cases.add(capture)
                     // Instant capture buffer for Photo, Pro and Portrait. Not with the phone maker's
                     // extensions (they don't support frame analysis) or Night (needs merged frames).
-                    val instantModes = cfg.mode == CameraMode.PHOTO ||
+                    val instantModes = (cfg.mode == CameraMode.PHOTO && (!extensionOn || analysisWithExtension)) ||
                         ((cfg.mode == CameraMode.PRO || cfg.mode == CameraMode.PORTRAIT) && !extensionOn)
                     if (instantModes) {
                         val info = Camera2CameraInfo.from(p.getCameraInfo(base))
@@ -400,16 +407,26 @@ class CameraEngine(private val context: Context) {
             val cam = try {
                 p.bindToLifecycle(owner, selector, *cases.toTypedArray())
             } catch (first: Exception) {
-                // Some phones can't run every stream together: retry with the essentials only.
+                // Some phones can't run every stream together: retry with the essentials only. The phone maker's
+                // processing is worth more than the frame analysis, so it goes last.
                 p.unbindAll()
                 val extra = optionalAnalysis
                 if (extra == null && !extensionOn) throw first
                 if (extra != null) {
                     cases.remove(extra)
                     photoFrames = null
+                    uprightAnalysis = null
                 }
-                extensionOn = false
-                p.bindToLifecycle(owner, base, *cases.toTypedArray())
+                val kept = if (extensionOn && extra != null) {
+                    runCatching { p.bindToLifecycle(owner, selector, *cases.toTypedArray()) }
+                        .onFailure { p.unbindAll() }.getOrNull()
+                } else {
+                    null
+                }
+                kept ?: run {
+                    extensionOn = false
+                    p.bindToLifecycle(owner, base, *cases.toTypedArray())
+                }
             }
             preview.setSurfaceProvider(previewView.surfaceProvider)
 
@@ -459,6 +476,10 @@ class CameraEngine(private val context: Context) {
         Lenses.widest(lenses, mainInfo.zoomState.value?.minZoomRatio ?: 1f)
             ?.let { lenses[it].zoom to others[it].cameraSelector }
     }.getOrNull()
+
+    private suspend fun extensionsManager(p: ProcessCameraProvider): ExtensionsManager? = runCatching {
+        ExtensionsManager.getInstanceAsync(context, p).await(mainExecutor)
+    }.getOrNull()?.also { extensions = it }
 
     /** A back + front camera pair this phone can run at the same time, or null (needs Android 11+). */
     private fun frontBackPair(p: ProcessCameraProvider): Pair<CameraSelector, CameraSelector>? {
@@ -699,6 +720,11 @@ class CameraEngine(private val context: Context) {
                 options.setCaptureRequestOption(CaptureRequest.SENSOR_SENSITIVITY, night.iso)
                 options.setCaptureRequestOption(CaptureRequest.SENSOR_EXPOSURE_TIME, night.exposureNs)
             }
+            bracketPlan?.let { b ->
+                options.setCaptureRequestOption(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_OFF)
+                options.setCaptureRequestOption(CaptureRequest.SENSOR_SENSITIVITY, b.iso)
+                options.setCaptureRequestOption(CaptureRequest.SENSOR_EXPOSURE_TIME, b.exposureNs)
+            }
             Camera2CameraControl.from(cam.cameraControl).setCaptureRequestOptions(options.build())
         }.getOrNull()
     }
@@ -734,7 +760,51 @@ class CameraEngine(private val context: Context) {
 
     /** True when the camera can take darker and brighter frames for HDR. */
     val canBracket: Boolean
-        get() = !usingExtension && proCaps?.let { it.evRange.first * it.evStep <= -1f && it.evRange.last * it.evStep >= 1f } == true
+        get() = !usingExtension && proCaps?.let {
+            it.manualSensor || (it.evRange.first * it.evStep <= -1f && it.evRange.last * it.evStep >= 1f)
+        } == true
+
+    /** Share of blown-out and of crushed pixels in the live view, 0..1 each. */
+    fun toneShares(): Pair<Float, Float> = liveClipped to liveShadows
+
+    /**
+     * Sets the next photos [stops] brighter or darker for an HDR frame, straight on the sensor when the phone allows it
+     * (a few frames), else through exposure compensation (auto-exposure has to walk there). 0 goes back to normal.
+     * Returns false when the camera didn't take the new exposure.
+     */
+    suspend fun bracket(stops: Float): Boolean {
+        val caps = proCaps
+        val iso = caps?.isoRange
+        val shutter = caps?.exposureRangeNs
+        if (stops == 0f) {
+            val wasManual = bracketPlan != null
+            bracketPlan = null
+            return if (wasManual) awaitOptions() else shiftExposure(0f)
+        }
+        val plan = if (caps?.manualSensor == true && iso != null && shutter != null && !usingExtension) {
+            BracketPlan.plan(meteredIso, meteredNs, stops, iso, shutter, opticalStabilization)
+        } else {
+            null
+        }
+        if (plan == null) {
+            if (bracketPlan != null) {
+                bracketPlan = null
+                awaitOptions()
+            }
+            return shiftExposure(stops)
+        }
+        bracketPlan = plan
+        return awaitOptions()
+    }
+
+    /** Pushes the current options and waits until the camera reports them in use. */
+    private suspend fun awaitOptions(): Boolean = try {
+        withTimeoutOrNull(700) { pushOptions()?.await(mainExecutor); true } == true
+    } catch (e: CancellationException) {
+        throw e
+    } catch (_: Exception) {
+        false
+    }
 
     /**
      * Makes the next photos [stops] brighter (or darker, below 0) and waits until the camera has settled on it.

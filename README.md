@@ -191,9 +191,9 @@ The desktop packages are not code-signed, so Windows shows a SmartScreen warning
 
 ## Versioning
 
-Four-part Android versions use `a.b.c.d` (current: `1.4.0.0`).
-The Android version code is `a*10000000 + b*1000000 + c*1000 + d` (`1.4.0.0` = `14000000`).
-The iOS and desktop version is `1.4.0`. The desktop build fails if it doesn't match the Android version.
+Four-part Android versions use `a.b.c.d` (current: `1.5.0.0`).
+The Android version code is `a*10000000 + b*1000000 + c*1000 + d` (`1.5.0.0` = `15000000`).
+The iOS and desktop version is `1.5.0`. The desktop build fails if it doesn't match the Android version.
 
 ## Tech stack
 
