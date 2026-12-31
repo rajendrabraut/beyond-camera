@@ -1,4 +1,4 @@
-# Dependabot: pinned GitHub Actions monthly; app dependencies weekly, minor and patch updates grouped into one PR per ecosystem.
+# Dependabot: pinned GitHub Actions monthly; app dependencies weekly, minor and patch updates grouped into one PR per ecosystem; major versions are skipped (security fixes still arrive once Dependabot security updates are on).
 version: 2
 updates:
   - package-ecosystem: github-actions
@@ -14,6 +14,9 @@ updates:
     groups:
       npm-minor-and-patch:
         update-types: ["minor", "patch"]
+    ignore:
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
   - package-ecosystem: cargo
     directories:
       - "/engine"
@@ -22,6 +25,9 @@ updates:
     groups:
       cargo-minor-and-patch:
         update-types: ["minor", "patch"]
+    ignore:
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
   - package-ecosystem: gradle
     directories:
       - "/"
@@ -30,3 +36,6 @@ updates:
     groups:
       gradle-minor-and-patch:
         update-types: ["minor", "patch"]
+    ignore:
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
