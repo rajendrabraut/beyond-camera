@@ -1,4 +1,4 @@
-# Keeps the pinned GitHub Actions current: each update PR moves the commit SHA and its version comment together.
+# Dependabot: pinned GitHub Actions monthly; app dependencies weekly, minor and patch updates grouped into one PR per ecosystem.
 version: 2
 updates:
   - package-ecosystem: github-actions
@@ -6,3 +6,27 @@ updates:
     schedule: { interval: monthly }
     groups:
       actions: { patterns: ["*"] }
+  - package-ecosystem: npm
+    directories:
+      - "/desktop"
+    schedule: { interval: weekly }
+    open-pull-requests-limit: 5
+    groups:
+      npm-minor-and-patch:
+        update-types: ["minor", "patch"]
+  - package-ecosystem: cargo
+    directories:
+      - "/engine"
+    schedule: { interval: weekly }
+    open-pull-requests-limit: 5
+    groups:
+      cargo-minor-and-patch:
+        update-types: ["minor", "patch"]
+  - package-ecosystem: gradle
+    directories:
+      - "/"
+    schedule: { interval: weekly }
+    open-pull-requests-limit: 5
+    groups:
+      gradle-minor-and-patch:
+        update-types: ["minor", "patch"]
