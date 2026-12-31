@@ -13,3 +13,7 @@
   and its JavaScript port, so a fix reaches both. It has no dependencies. iOS can use it later.
 - **2026-12-29** Desktop time-lapse writes its own small WebM file: the browser's recorder only records in real time, and a
   library would have been the app's first dependency.
+- **2026-12-31** A finished photo replaces the first one only if it keeps 85% of its detail (gradient energy over
+  contrast, noise taken off), compared at 3/4 of the first photo's size: at its full size the preview stream's own edge
+  enhancement made steady stills measure softer. Simulated: steady stills 0.91 to 1.08, a 5-pixel smear 0.83. Keeping
+  the smaller first photo is better than a blurred large one.
